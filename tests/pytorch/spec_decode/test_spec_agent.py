@@ -44,16 +44,13 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
     assert agent.get_proposal_method() == expected
 
 
-def test_rejection_sampling_delegates_complete_logits(monkeypatch):
+@pytest.mark.parametrize('num_spec_tokens', [1, 2, 3])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, num_spec_tokens):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
     batch_size = 2
-    num_spec_tokens = 2
     num_positions = num_spec_tokens + 1
     vocab_size = 16
-    expected_target_ids = torch.tensor([
-        [3, 4, 5],
-        [6, 7, 8],
-    ])
+    expected_target_ids = torch.arange(3, 3 + batch_size * num_positions).reshape(batch_size, num_positions)
     target_logits = torch.full(
         (batch_size * num_positions, vocab_size),
         -100.0,
@@ -110,7 +107,7 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
     )
     rejection_sampler = _RecordingRejectionSampler()
     agent = object.__new__(SpecModelAgent)
-    agent.num_spec_tokens = num_spec_tokens
+    agent.num_spec_tokens = 3  # Fixed generation capacity, independent of verification width.
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     agent.guided_helper = _GuidedHelper()
     agent.rejection_sampler = rejection_sampler

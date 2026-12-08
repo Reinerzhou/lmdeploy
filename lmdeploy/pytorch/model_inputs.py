@@ -275,7 +275,8 @@ class ModelInputs:
              input_ids: torch.Tensor,
              step_seqlens: torch.Tensor = None,
              *,
-             ssm_state_cursor: 'SSMStateCursor | None' = None):
+             ssm_state_cursor: 'SSMStateCursor | None' = None,
+             next_query_len: int | None = None):
         """Update input ids."""
         assert self.is_decoding
         if step_seqlens is None:
@@ -286,19 +287,30 @@ class ModelInputs:
 
         mrope_pos_ids = self.mrope_pos_ids
         if mrope_pos_ids is not None:
-            mrope_pos_ids = mrope_pos_ids.unflatten(1, (-1, self.max_q_seqlen)) + step_seqlens[None, :, None]
+            mrope_pos_ids = mrope_pos_ids.unflatten(1, (-1, self.max_q_seqlen))
+            if next_query_len is not None and next_query_len != self.max_q_seqlen:
+                positions = torch.arange(next_query_len, device=mrope_pos_ids.device)
+                mrope_pos_ids = mrope_pos_ids[:, :, :1] + positions
+            mrope_pos_ids = mrope_pos_ids + step_seqlens[None, :, None]
             mrope_pos_ids = mrope_pos_ids.flatten(1, 2)
 
         ssm_state_meta = self.ssm_state_meta
         if ssm_state_meta is not None:
             if ssm_state_cursor is None:
                 raise ValueError('Compact state advancement requires the worker cursor.')
-            ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens)
+            ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens,
+                                                     width=next_query_len)
+        next_seq_length = self.seq_length
+        if next_query_len is not None and next_query_len != self.max_q_seqlen:
+            next_seq_length = torch.full_like(self.seq_length, next_query_len)
+        next_query_len = self.max_q_seqlen if next_query_len is None else next_query_len
         return self.clone(
             input_ids=input_ids,
+            seq_length=next_seq_length,
+            max_q_seqlen=next_query_len,
             history_lengths=self.history_lengths + step_seqlens,
-            max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
-            sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
+            max_kv_seqlen=self.max_kv_seqlen + next_query_len,
+            sum_kv_seqlen=self.sum_kv_seqlen + next_query_len * self.seq_length.numel(),
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,

@@ -326,7 +326,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         if model_inputs.is_dummy:
             # skip rejection sampling for dummy inputs
             next_token_ids = model_inputs.input_ids.new_zeros(batch_size)
-            output_len = 1 + self.num_spec_tokens if model_inputs.is_decoding else 1
+            output_len = model_inputs.max_q_seqlen if model_inputs.is_decoding else 1
             output_token_ids = model_inputs.input_ids.new_zeros(batch_size, output_len)
             new_extra_inputs = extra_inputs.clone(
                 next_token_ids=next_token_ids,
@@ -338,7 +338,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
             return new_extra_inputs
 
-        num_expand_sampling = 1 if not model_inputs.is_decoding else self.num_spec_tokens + 1
+        num_expand_sampling = model_inputs.max_q_seqlen if model_inputs.is_decoding else 1
         expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling)
         guided_helper = self.guided_helper
         guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
@@ -378,7 +378,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 num_rejected_tokens,
                 output_token_ids,
                 next_token_ids,
-                self.num_spec_tokens,
+                num_expand_sampling - 1,
             )
         else:
             # Prefill path — handle guided decoding manually (same pattern as
@@ -452,7 +452,7 @@ class SpecModelAgent(BaseSpecModelAgent):
 
         scores_3d = scores.view(batch_size, num_expand, -1)
         await guided_helper.apply_serial_bitmask(
-            scores_3d, guided_processors, draft_token_ids, self.num_spec_tokens)
+            scores_3d, guided_processors, draft_token_ids, num_expand - 1)
 
         scores = scores_3d.view(batch_size * num_expand, -1)
         return scores, raw_logprobs

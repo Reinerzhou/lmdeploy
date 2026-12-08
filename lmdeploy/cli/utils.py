@@ -99,9 +99,12 @@ def get_speculative_config(args):
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
+            verification_batch_sizes=getattr(args, 'speculative_verification_batch_sizes', None),
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
+    elif getattr(args, 'speculative_verification_batch_sizes', None) is not None:
+        raise ValueError('--speculative-verification-batch-sizes requires --speculative-algorithm dspark.')
     return speculative_config
 
 
@@ -919,6 +922,10 @@ class ArgumentHelper:
                                 type=int,
                                 default=1,
                                 help='The number of speculative tokens to generate per step')
+
+        spec_group.add_argument('--speculative-verification-batch-sizes', type=json.loads, default=None,
+                                help='DSpark target verification buckets as JSON [[batch_upper_bound,K],...]. '
+                                'The last K also applies above the final bound; draft length stays fixed.')
 
         spec_group.add_argument(
             '--speculative-dflash-block-size',

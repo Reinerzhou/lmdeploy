@@ -185,7 +185,8 @@ class ARSpecStepInputs(StepInputs):
         input_ids[:, 0] = next_token_ids
         input_ids[:, 1:] = extra_inputs.output_draft_token_ids
         input_ids = input_ids.flatten()[None, :]
-        self.model_inputs = model_inputs.step(input_ids, step_seqlens, ssm_state_cursor=self.ssm_state_cursor)
+        self.model_inputs = model_inputs.step(input_ids, step_seqlens, ssm_state_cursor=self.ssm_state_cursor,
+                                               next_query_len=num_spec_tokens + 1)
         self.extra_inputs = extra_inputs
 
         # advance sampling state

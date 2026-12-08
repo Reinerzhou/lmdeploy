@@ -979,6 +979,9 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
+        verification_batch_sizes: Optional DSpark verification buckets as
+            (inclusive batch upper bound, K) pairs. The final K also covers
+            larger batches. Draft generation retains num_speculative_tokens.
         dflash_block_size: DFlash query/verify window length. When set, this
             DFlash-specific value overrides ``num_speculative_tokens`` using
             ``num_speculative_tokens = dflash_block_size - 1``.
@@ -987,6 +990,9 @@ class SpeculativeConfig:
     model: str = ''
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
+    # Inclusive batch upper bounds paired with verification K. Beyond the
+    # last bound, keep its K. Draft generation always retains the configured K.
+    verification_batch_sizes: list[tuple[int, int]] | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -998,3 +1004,8 @@ class SpeculativeConfig:
             # DFlash's complete query contains the current/next target token in
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
+        if self.verification_batch_sizes is not None:
+            if self.method != 'dspark':
+                raise ValueError('Batch-dependent verification currently requires method="dspark".')
+            from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
+            BatchVerificationPolicy(self.num_speculative_tokens, self.verification_batch_sizes)

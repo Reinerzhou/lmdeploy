@@ -484,6 +484,11 @@ class BaseModelAgent:
         self.inputs_strategy = self.strategy_factory.build_model_inputs_strategy()
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
+        self.verification_policy = None
+        if specdecode_config is not None and specdecode_config.verification_batch_sizes is not None:
+            from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
+            self.verification_policy = BatchVerificationPolicy(specdecode_config.num_speculative_tokens,
+                                                                 specdecode_config.verification_batch_sizes)
 
         # spec decoding
         self.spec_agent = build_spec_agent(specdecode_config,
@@ -650,8 +655,18 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in self.patched_model.get_decode_warmup_variants():
-                    self._forward_impl(inputs, decode_warmup_kwargs=overrides)
+                verification_policy = getattr(self, 'verification_policy', None)
+                widths = (verification_policy.query_lengths if verification_policy is not None
+                          else (inputs.max_q_seqlen,))
+                for width in widths:
+                    if width != inputs.max_q_seqlen:
+                        from lmdeploy.pytorch.spec_decode.verification import select_verification_inputs
+                        extra = self.inputs_strategy.make_dummy_extra_inputs(inputs)
+                        warmup_inputs, _ = select_verification_inputs(inputs, extra, width - 1)
+                    else:
+                        warmup_inputs = inputs
+                    for overrides in self.patched_model.get_decode_warmup_variants():
+                        self._forward_impl(warmup_inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -1200,6 +1215,14 @@ class BaseModelAgent:
                 inputs,
                 delta,
             )
+
+        verification_policy = getattr(self, 'verification_policy', None)
+        if inputs.is_decoding and verification_policy is not None:
+            from lmdeploy.pytorch.spec_decode.verification import select_verification_inputs
+            length = verification_policy.select(inputs.seq_length.numel())
+            inputs, extra_inputs = select_verification_inputs(inputs, extra_inputs, length)
+            logger.debug('DSpark verification: batch=%d draft_K=%d verify_K=%d.',
+                         inputs.seq_length.numel(), verification_policy.capacity, length)
 
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:
