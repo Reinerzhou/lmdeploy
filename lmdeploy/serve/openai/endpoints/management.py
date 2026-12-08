@@ -211,14 +211,20 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.BAD_REQUEST,
                 'The "level" query parameter must be 1 or 2.')
         async_engine = server_context.async_engine
-        await async_engine.sleep(level)
+        try:
+            await async_engine.sleep(level)
+        except NotImplementedError as exc:
+            return create_error_response(HTTPStatus.BAD_REQUEST, str(exc))
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])
     async def wakeup(raw_request: Request = None):
         tags = raw_request.query_params.getlist('tags')
         tags = tags or None
-        server_context.async_engine.wakeup(tags)
+        try:
+            server_context.async_engine.wakeup(tags)
+        except NotImplementedError as exc:
+            return create_error_response(HTTPStatus.BAD_REQUEST, str(exc))
         return Response(status_code=200)
 
     @router.get('/is_sleeping')

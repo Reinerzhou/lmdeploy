@@ -594,7 +594,12 @@ class Engine(EngineBase):
 
     def update_params(self, request: Any):
         """Update params."""
+        self._check_vmm_weight_update()
         self.executor.update_params(request)
+
+    def _check_vmm_weight_update(self):
+        if getattr(getattr(self, 'cache_config', None), 'kv_cache_vmm', False):
+            raise NotImplementedError('KV VMM currently requires fixed weights for the serving lifetime.')
 
     def _get_weights_update_lock(self):
         """Get the disaggregated weights-update lock."""
@@ -613,6 +618,7 @@ class Engine(EngineBase):
 
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
+        self._check_vmm_weight_update()
         return await self._run_weights_update(self.executor.update_weights_from_ipc,
                                               request, reject_reason)
 
@@ -622,10 +628,12 @@ class Engine(EngineBase):
 
     async def init_weights_update_group(self, request: Any):
         """Init disaggregated weights-update process group."""
+        self._check_vmm_weight_update()
         return await self._run_weights_update(self.executor.init_weights_update_group, request)
 
     async def update_weights_from_distributed(self, request: Any):
         """Receive weights through the disaggregated process group."""
+        self._check_vmm_weight_update()
         return await self._run_weights_update(self.executor.update_weights_from_distributed, request)
 
     async def destroy_weights_update_group(self, request: Any):
@@ -664,6 +672,8 @@ class Engine(EngineBase):
 
     async def sleep(self, level: int = 1):
         """Sleep."""
+        if getattr(getattr(self, 'cache_config', None), 'kv_cache_vmm', False):
+            raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         # log sleep tags so we can resume at the right condition in wakeup.
         self._sleeping_tags = _SLEEPING_TAGS.copy()
@@ -682,6 +692,8 @@ class Engine(EngineBase):
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
+        if getattr(getattr(self, 'cache_config', None), 'kv_cache_vmm', False):
+            raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         wakeup_tags = tags
         logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
                     wakeup_tags, sorted(self._sleeping_tags))

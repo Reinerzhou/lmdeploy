@@ -1,6 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 
+import torch
+
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.devices import DeviceContext
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
@@ -97,6 +99,47 @@ class UniExecutor(ExecutorBase):
 
     def warmup(self):
         self.model_agent.warmup()
+
+    def begin_vmm_warmup(self):
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
+    def finalize_vmm_capacity(self):
+        """Commit all caches before publishing one shared scheduler capacity."""
+        from lmdeploy.pytorch.engine.cache_engine.vmm import fit_capacity
+        torch.cuda.synchronize()
+        transient_peak = max(0, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated())
+        # Release idle PyTorch blocks before querying physical memory. VMM is
+        # outside PyTorch's counters and is accounted for explicitly below.
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info()
+        engines = [self.model_agent.cache_engine]
+        if self.model_agent.spec_agent.cache_engine is not None:
+            engines.append(self.model_agent.spec_agent.cache_engine)
+        allocations = [engine.vmm_allocation for engine in engines]
+        committed = sum(allocation.storage.committed_bytes for allocation in allocations)
+        headroom = max(self._vmm_runtime_headroom, transient_peak) + self.cache_config.kv_cache_vmm_safety_margin
+        budget = int((free + committed - headroom) * self.cache_config.cache_max_entry_count)
+        logger.info('KV VMM memory snapshot: driver_free=%d MiB, torch_allocated=%d MiB, '
+                    'torch_reserved=%d MiB, transient_peak=%d MiB, KV_budget=%d MiB.',
+                    free >> 20, torch.cuda.memory_allocated() >> 20, torch.cuda.memory_reserved() >> 20,
+                    transient_peak >> 20, budget >> 20)
+        capacity = fit_capacity(allocations, budget, self.cache_config.kv_cache_vmm_reserved_blocks,
+                                max(2, self.cache_config.num_reserved_gpu_blocks + 1))
+        if self._vmm_explicit_capacity and capacity < self._vmm_explicit_capacity:
+            raise RuntimeError('Explicit num_gpu_blocks does not fit after KV VMM warmup; startup aborted.')
+        for allocation in allocations:
+            allocation.commit(capacity)
+        # A mapping failure propagates above. No partially committed capacity
+        # may reach the host scheduler or a ready server.
+        torch.cuda.synchronize()
+        for engine in engines:
+            engine.cache_config.num_gpu_blocks = capacity
+        self.cache_config.num_gpu_blocks = capacity
+        logger.info('KV VMM finalized: reserved=%d blocks, usable=%d blocks, mapped=%d MiB, headroom=%d MiB.',
+                    self.cache_config.kv_cache_vmm_reserved_blocks,
+                    capacity - self.cache_config.num_reserved_gpu_blocks,
+                    sum(allocation.storage.committed_bytes for allocation in allocations) >> 20, headroom >> 20)
 
     def start(self, forward_event: asyncio.Event):
         """Start engine loop."""

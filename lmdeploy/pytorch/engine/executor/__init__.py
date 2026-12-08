@@ -180,6 +180,9 @@ def build_executor(
     if distributed_executor_backend is None:
         distributed_executor_backend = get_distributed_executor_backend(world_size, dp, device_type, logger)
 
+    from lmdeploy.pytorch.engine.cache_engine.vmm import validate_vmm_config
+    validate_vmm_config(cache_config, dist_config, misc_config, distributed_executor_backend)
+
     if dp > 1:
         assert distributed_executor_backend == 'ray', (
             'dp>1 requires distributed_executor_backend="ray", ',

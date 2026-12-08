@@ -627,8 +627,25 @@ class ExecutorBase:
 
         free_mems = self._get_free_gpu_mems()
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
+        before_runtime = free_mems
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
-        self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+        if self.cache_config.kv_cache_vmm:
+            # Reserve against the pre-warmup ceiling; map only dummy blocks.
+            # Graph/workspace allocations and runtime headroom determine the
+            # smaller scheduler-visible capacity after warmup.
+            self._vmm_runtime_headroom = before_runtime[0] - free_mems[0]
+            self._vmm_explicit_capacity = self.cache_config.num_gpu_blocks
+            capacity = self._vmm_explicit_capacity or int(
+                before_runtime[0] * self.cache_config.cache_max_entry_count) // cache_block_sizes[0].total
+            if capacity <= max(2, self.cache_config.num_reserved_gpu_blocks):
+                raise RuntimeError('Insufficient GPU memory for the KV VMM reservation.')
+            for config in (self.cache_config, spec_cache_config):
+                if config is not None:
+                    config.kv_cache_vmm = True
+                    config.kv_cache_vmm_reserved_blocks = capacity
+                    config.num_gpu_blocks = capacity
+        else:
+            self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
 
         self.set_cache_config(self.cache_config, spec_cache_config)
         self.set_model_config(self.model_config, spec_model_config)
@@ -660,9 +677,15 @@ class ExecutorBase:
         if self.misc_config.memdecode_config is not None:
             logger.info('Building MemDecode memory KV/state cache engines.')
         self.build_cache_engine()
-        self._log_kv_cache_capacity()
+        if not self.cache_config.kv_cache_vmm:
+            self._log_kv_cache_capacity()
+        else:
+            self.begin_vmm_warmup()
         logger.info('Warming up model.')
         self.warmup()
+        if self.cache_config.kv_cache_vmm:
+            self.finalize_vmm_capacity()
+            self._log_kv_cache_capacity()
 
     @contextlib.contextmanager
     def remote_log(self, msg: str):

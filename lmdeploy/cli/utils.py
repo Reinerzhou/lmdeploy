@@ -554,6 +554,13 @@ class ArgumentHelper:
                                    'Use 0 to auto-size from cache-max-entry-count.')
 
     @staticmethod
+    def kv_cache_vmm(parser):
+        parser.add_argument('--kv-cache-vmm', action='store_true',
+                            help='Finalize KV capacity after warmup using CUDA VMM (single GPU, packed KV only).')
+        parser.add_argument('--kv-cache-vmm-safety-margin', type=int, default=256 * 1024**2,
+                            help='Additional free-memory headroom in bytes for KV VMM.')
+
+    @staticmethod
     def adapters(parser):
         """Add argument adapters to parser."""
 

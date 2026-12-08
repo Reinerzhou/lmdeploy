@@ -117,10 +117,18 @@ class CacheEngine:
         """Allocate caches on GPU."""
         # Non-CUDA device integrations patch the canonical "cuda" device path
         # before reaching this layer, so keep using it here.
-        self.gpu_allocation = self.block_cache_plan.allocate(
-            num_logical_blocks=self.cache_config.num_gpu_blocks,
-            device='cuda',
-        )
+        self.vmm_allocation = None
+        if self.cache_config.kv_cache_vmm:
+            from .vmm import allocate_packed_vmm
+            self.vmm_allocation = allocate_packed_vmm(
+                self.block_cache_plan, self.cache_config.kv_cache_vmm_reserved_blocks,
+                max(1, self.cache_config.num_reserved_gpu_blocks))
+            self.gpu_allocation = self.vmm_allocation.allocation
+        else:
+            self.gpu_allocation = self.block_cache_plan.allocate(
+                num_logical_blocks=self.cache_config.num_gpu_blocks,
+                device='cuda',
+            )
         caches = self.gpu_allocation.tensor_views
         self._block_caches = self._build_block_cache_view(caches)
         return self._build_model_layer_cache(caches)
@@ -186,8 +194,10 @@ class CacheEngine:
         return MappingProxyType(connector_caches)
 
     def _build_swap_pairs(self):
-        """Resolve compatible CPU-to-device cache entries once at build
-        time."""
+        """Resolve compatible CPU-to-device cache entries once at build time."""
+        if getattr(self, 'vmm_allocation', None) is not None:
+            self._swap_in_pairs = self._swap_out_pairs = ()
+            return
         cpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.cpu_allocation.pools]
         gpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.gpu_allocation.pools]
 

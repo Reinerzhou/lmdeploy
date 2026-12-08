@@ -146,6 +146,7 @@ class SubCliServe:
         ArgumentHelper.device(pt_group)
         ArgumentHelper.eager_mode(pt_group)
         ArgumentHelper.empty_init(pt_group)
+        ArgumentHelper.kv_cache_vmm(pt_group)
         ArgumentHelper.logprobs_mode(pt_group)
         ArgumentHelper.dllm_block_length(pt_group)
         ArgumentHelper.dllm_unmasking_strategy(pt_group)
@@ -274,6 +275,8 @@ class SubCliServe:
                 max_batch_size=max_batch_size,
                 cache_max_entry_count=args.cache_max_entry_count,
                 num_gpu_blocks=args.num_gpu_blocks,
+                kv_cache_vmm=args.kv_cache_vmm,
+                kv_cache_vmm_safety_margin=args.kv_cache_vmm_safety_margin,
                 block_size=args.cache_block_seq_len,
                 kernel_block_size=args.kernel_block_size,
                 session_len=args.session_len,

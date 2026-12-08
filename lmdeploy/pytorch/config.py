@@ -179,6 +179,10 @@ class CacheConfig:
     dcp: int = 1
     window_size: int = -1
     cache_max_entry_count: float = 0.8
+    kv_cache_vmm: bool = False
+    kv_cache_vmm_safety_margin: int = 256 * 1024**2
+    # Internal immutable VA capacity; num_gpu_blocks becomes usable capacity.
+    kv_cache_vmm_reserved_blocks: int = 0
     max_prefill_token_num: int = 8192
     cudagraph_capture_batch_sizes: list[int] | None = None
     enable_prefix_caching: bool = False

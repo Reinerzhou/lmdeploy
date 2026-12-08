@@ -80,6 +80,8 @@ class ConfigBuilder:
             num_cpu_blocks=engine_config.num_cpu_blocks,
             num_gpu_blocks=engine_config.num_gpu_blocks,
             cache_max_entry_count=engine_config.cache_max_entry_count,
+            kv_cache_vmm=engine_config.kv_cache_vmm,
+            kv_cache_vmm_safety_margin=engine_config.kv_cache_vmm_safety_margin,
             max_prefill_token_num=engine_config.max_prefill_token_num,
             cudagraph_capture_batch_sizes=engine_config.cudagraph_capture_batch_sizes,
             enable_prefix_caching=engine_config.enable_prefix_caching,

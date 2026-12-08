@@ -402,6 +402,10 @@ class AsyncEngine:
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
         """
+        # Reject before gating inference or aborting sessions. A backend-only
+        # check runs after these public lifecycle side effects have occurred.
+        if getattr(getattr(self, 'backend_config', None), 'kv_cache_vmm', False):
+            raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         await self.stop_all_session()
@@ -417,6 +421,8 @@ class AsyncEngine:
                 wake_up should be called with all tags (or None) before the
                 engine is used again.
         """
+        if getattr(getattr(self, 'backend_config', None), 'kv_cache_vmm', False):
+            raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         tags = tags or list(self.sleeping_tags)
         if any(tag not in self.sleeping_tags for tag in tags):
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
