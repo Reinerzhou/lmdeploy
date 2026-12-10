@@ -128,7 +128,7 @@ class UniExecutor(ExecutorBase):
                     free >> 20, torch.cuda.memory_allocated() >> 20, torch.cuda.memory_reserved() >> 20,
                     transient_peak >> 20, budget >> 20)
         capacity = fit_capacity(allocations, budget, self.cache_config.kv_cache_vmm_reserved_blocks,
-                                max(2, self.cache_config.num_reserved_gpu_blocks + 1))
+                                self.cache_config.min_vmm_gpu_blocks)
         if self._vmm_explicit_capacity and capacity < self._vmm_explicit_capacity:
             raise RuntimeError('Explicit num_gpu_blocks does not fit after KV VMM warmup; startup aborted.')
         commit_capacity(allocations, capacity)

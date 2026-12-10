@@ -289,8 +289,8 @@ def fit_capacity(allocations, budget: int, maximum: int, minimum: int) -> int:
     def cost(blocks):
         return sum(allocation.cost(blocks) for allocation in allocations)
 
-    if cost(minimum) > budget:
-        raise RuntimeError('Insufficient GPU memory for the minimum KV VMM capacity after warmup.')
+    if maximum < minimum or cost(minimum) > budget:
+        raise RuntimeError(f'Cannot fit the minimum KV VMM capacity of {minimum} blocks after warmup.')
     low, high = minimum, maximum
     while low < high:
         middle = (low + high + 1) // 2

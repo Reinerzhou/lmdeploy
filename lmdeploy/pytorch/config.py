@@ -231,6 +231,21 @@ class CacheConfig:
         self.cudagraph_capture_batch_sizes = normalize_cudagraph_capture_batch_sizes(
             self.cudagraph_capture_batch_sizes, self.max_batches)
 
+    def get_session_token_capacity(self, num_gpu_blocks: int) -> int:
+        """Maximum session tokens after reserving system and decode blocks."""
+        scheduler_block_size = self.block_size * self.dcp
+        max_tokens = (num_gpu_blocks - self.num_reserved_gpu_blocks) * scheduler_block_size
+        if self.window_size is not None and 0 < self.window_size <= max_tokens:
+            max_tokens = (1 << 63) - 1
+        return max_tokens - scheduler_block_size
+
+    @property
+    def min_vmm_gpu_blocks(self) -> int:
+        """Smallest VMM reservation that can serve a nonempty session."""
+        blocks = max(2, self.num_reserved_gpu_blocks + 1)
+        # A full sliding window can already fit in one usable block.
+        return blocks if self.get_session_token_capacity(blocks) > 0 else blocks + 1
+
     @property
     def use_mooncake_store(self) -> bool:
         """Whether this engine uses the Mooncake Store connector."""

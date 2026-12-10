@@ -395,6 +395,8 @@ def test_common_capacity_accounts_for_target_draft_rounding():
     assert fit_capacity([target, draft], 700, 30, 2) == 6
     with pytest.raises(RuntimeError, match='minimum'):
         fit_capacity([target, draft], 100, 30, 2)
+    with pytest.raises(RuntimeError, match='minimum'):
+        fit_capacity([target, draft], 10000, 2, 3)
     target.storages[0].close()
     draft.storages[0].close()
 
@@ -447,6 +449,65 @@ def test_finalize_publishes_only_after_all_commits(monkeypatch, failure, explici
         assert configs[0].kv_cache_vmm_reserved_blocks == (explicit or 30)
     target.storages[0].close()
     draft.storages[0].close()
+
+
+@pytest.mark.parametrize(('explicit', 'initial', 'final', 'reserved', 'window', 'error', 'session_len'), [
+    (0, 2, 2, 1, -1, 'runtime', None),        # Initial prefill budget is too small.
+    (2, 8, 2, 1, -1, 'reservation', None),    # Explicit virtual capacity is too small.
+    (0, 8, 2, 1, -1, 'minimum', None),        # Only the measured budget is too small.
+    (0, 8, 3, 1, -1, None, 64),
+    (0, 8, 3, 2, -1, 'minimum', None),
+    (0, 8, 4, 2, -1, None, 64),
+    (0, 2, 2, 1, 64, None, 1024),            # One available block holds the whole window.
+    (0, 8, 2, 1, 65, 'minimum', None),
+])
+def test_vmm_capacity_supports_nonempty_session(monkeypatch, explicit, initial, final, reserved, window,
+                                                error, session_len):
+    from lmdeploy.pytorch.engine.engine import Engine
+    from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
+
+    block_bytes = 64
+    config = CacheConfig(1, 64, 0, explicit, max_prefill_token_num=1, window_size=window,
+                         num_reserved_gpu_blocks=reserved, cache_max_entry_count=0.5,
+                         kv_cache_vmm=True, kv_cache_vmm_safety_margin=0)
+    executor = object.__new__(UniExecutor)
+    executor.cache_config = config
+    executor.model_config = SimpleNamespace(update_cache_config_func=None, use_flash_mla=True, states_shapes=[],
+                                            enable_replayssm=False, vocab_size=1)
+    executor.misc_config = MiscConfig()
+    executor.specdecode_config = None
+    agent = executor.model_agent = Mock()
+    agent.build_cache_plans.return_value = (block_bytes,)
+    # The one-token prefill reserves six runtime bytes. Half the remainder goes to KV.
+    agent.get_free_mem.return_value = 6 + 2 * initial * block_bytes
+    if error in ('runtime', 'reservation'):
+        with pytest.raises(RuntimeError, match=error):
+            executor.update_configs()
+        agent.set_cache_config.assert_not_called()
+        return
+
+    executor.update_configs()
+    ceiling = config.kv_cache_vmm_reserved_blocks
+    rows = VirtualRows(FakeDriver(), 1, block_bytes, ceiling)
+    rows.grow(reserved)
+    agent.cache_engine = SimpleNamespace(cache_config=config, vmm_allocation=VMMCacheAllocation(None, (rows,)))
+    agent.spec_agent.cache_engine = None
+    free = executor._vmm_runtime_headroom + 2 * final * block_bytes - rows.committed_bytes
+    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda: (free, 4096))
+    for name in ('synchronize', 'empty_cache', 'max_memory_allocated', 'memory_allocated', 'memory_reserved'):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            executor.finalize_vmm_capacity()
+        assert config.num_gpu_blocks == ceiling
+        assert rows.committed_blocks == reserved
+    else:
+        executor.finalize_vmm_capacity()
+        assert config.num_gpu_blocks == rows.committed_blocks == final
+        engine = SimpleNamespace(cache_config=config, scheduler_config=SimpleNamespace(max_session_len=1024))
+        assert Engine._get_max_session_len(engine) == session_len
+    rows.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA VMM and CUDA Graphs')

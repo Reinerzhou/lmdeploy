@@ -357,7 +357,7 @@ class ExecutorBase:
         if use_vmm:
             if not rank_cache_block_sizes or min(rank_cache_block_sizes) <= 0:
                 raise ValueError('KV VMM requires a non-empty block-cache plan.')
-            minimum_blocks = max(2, self.cache_config.num_reserved_gpu_blocks + 1)
+            minimum_blocks = self.cache_config.min_vmm_gpu_blocks
             if self.cache_config.num_gpu_blocks:
                 cache_max_entry_count = 1
                 preferred_blocks = min(preferred_blocks, self.cache_config.num_gpu_blocks)
@@ -657,8 +657,9 @@ class ExecutorBase:
             self._vmm_explicit_capacity = self.cache_config.num_gpu_blocks
             capacity = self._vmm_explicit_capacity or int(
                 before_runtime[0] * self.cache_config.cache_max_entry_count) // cache_block_sizes[0].total
-            if capacity < max(2, self.cache_config.num_reserved_gpu_blocks + 1):
-                raise RuntimeError('Insufficient GPU memory for the KV VMM reservation.')
+            if capacity < self.cache_config.min_vmm_gpu_blocks:
+                raise RuntimeError(f'KV VMM reservation of {capacity} blocks is below the minimum of '
+                                   f'{self.cache_config.min_vmm_gpu_blocks} blocks for a nonempty session.')
             for config in (self.cache_config, spec_cache_config):
                 if config is not None:
                     config.kv_cache_vmm = True

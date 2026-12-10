@@ -357,19 +357,9 @@ class Engine(EngineBase):
     def _get_max_session_len(self):
         """Get max session len."""
         session_len = self.scheduler_config.max_session_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
-        # Convert per-rank physical cache capacity to unsharded token capacity.
-        scheduler_block_size = self.cache_config.block_size * self.cache_config.dcp
-        max_tokens = num_gpu_blocks * scheduler_block_size
-        window_size = self.cache_config.window_size
-        if window_size > 0 and window_size <= max_tokens:
-            max_tokens = (1 << 63) - 1
-        max_tokens -= scheduler_block_size
-        if session_len is None:
-            session_len = max_tokens
-        else:
-            session_len = min(max_tokens, session_len)
-        return session_len
+        cache = self.cache_config
+        max_tokens = cache.get_session_token_capacity(cache.num_gpu_blocks)
+        return max_tokens if session_len is None else min(max_tokens, session_len)
 
     def _on_add_session(self, reqs: list[Request], **kwargs):
         """On add session callback."""
