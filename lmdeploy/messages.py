@@ -482,7 +482,7 @@ class PytorchEngineConfig:
 
     Args:
         kv_cache_vmm: Reserve stable KV virtual addresses and finalize physical
-            capacity after warmup. Experimental, single-GPU CUDA, packed KV.
+            capacity after warmup. Experimental, single-GPU CUDA.
         kv_cache_vmm_safety_margin: Additional memory headroom in bytes when
             kv_cache_vmm is enabled. Default 256 MiB.
         dtype: data type for model weights and activations. It can be
@@ -619,8 +619,8 @@ class PytorchEngineConfig:
     num_cpu_blocks: int = 0
     num_gpu_blocks: int = 0
     adapters: dict[str, str] = None
-    kv_cache_vmm: bool = False
-    kv_cache_vmm_safety_margin: int = 256 * 1024**2
+    kv_cache_vmm: bool = field(default=False, kw_only=True)
+    kv_cache_vmm_safety_margin: int = field(default=256 * 1024**2, kw_only=True)
     max_prefill_token_num: int = 8192
     cudagraph_capture_batch_sizes: list[int] | None = None
     thread_safe: bool = False

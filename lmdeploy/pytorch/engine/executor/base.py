@@ -637,7 +637,7 @@ class ExecutorBase:
             self._vmm_explicit_capacity = self.cache_config.num_gpu_blocks
             capacity = self._vmm_explicit_capacity or int(
                 before_runtime[0] * self.cache_config.cache_max_entry_count) // cache_block_sizes[0].total
-            if capacity <= max(2, self.cache_config.num_reserved_gpu_blocks):
+            if capacity < max(2, self.cache_config.num_reserved_gpu_blocks + 1):
                 raise RuntimeError('Insufficient GPU memory for the KV VMM reservation.')
             for config in (self.cache_config, spec_cache_config):
                 if config is not None:

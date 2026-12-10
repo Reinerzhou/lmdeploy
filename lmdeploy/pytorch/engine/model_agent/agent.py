@@ -2309,10 +2309,14 @@ class BaseModelAgent:
             logger.exception(msg)
             return False, msg
 
+    @property
+    def _uses_kv_vmm(self) -> bool:
+        return getattr(getattr(self, 'cache_config', None), 'kv_cache_vmm', False)
+
     @torch.inference_mode()
     async def sleep(self, level: int = 1):
         """Sleep."""
-        if self.cache_config.kv_cache_vmm:
+        if self._uses_kv_vmm:
             raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
@@ -2369,7 +2373,7 @@ class BaseModelAgent:
     @torch.inference_mode()
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        if self.cache_config.kv_cache_vmm:
+        if self._uses_kv_vmm:
             raise NotImplementedError('KV VMM requires a fixed serving lifetime; sleep/wakeup is unsupported.')
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
@@ -2405,7 +2409,7 @@ class BaseModelAgent:
 
     def release(self):
         """release."""
-        if self.cache_config.kv_cache_vmm:
+        if self._uses_kv_vmm:
             torch.cuda.synchronize()
         self._shutdown_kv_connector()
         self.reset_graph_runner()

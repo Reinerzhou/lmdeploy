@@ -13,7 +13,8 @@ from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSp
 from lmdeploy.pytorch.engine.cache_engine.vmm import (
     VirtualRows,
     VMMCacheAllocation,
-    allocate_packed_vmm,
+    allocate_vmm,
+    commit_capacity,
     fit_capacity,
     validate_vmm_config,
 )
@@ -24,6 +25,7 @@ class FakeDriver:
 
     def __init__(self):
         self.handles, self.mappings, self.reservations = {}, {}, {}
+        self.next_address = 4096
         self.next_handle = 1
         self.failure = None
         self.count = 0
@@ -36,11 +38,13 @@ class FakeDriver:
                 raise RuntimeError('injected allocation failure')
 
     def reserve(self, size):
-        self.reservations[4096] = size
-        return 4096
+        address = self.next_address
+        self.next_address += size
+        self.reservations[address] = size
+        return address
 
     def free(self, address, size):
-        assert not self.mappings and not self.handles
+        assert not any(address <= start < address + size for start in self.mappings)
         assert self.reservations.pop(address) == size
 
     def create(self, size):
@@ -97,21 +101,33 @@ def test_public_vmm_config_reaches_cache_builder():
     assert cache.kv_cache_vmm and cache.kv_cache_vmm_safety_margin == 1048576
 
 
+def test_vmm_preserves_existing_positional_config_arguments():
+    from inspect import signature
+
+    from lmdeploy.messages import PytorchEngineConfig
+    for config, after_ratio in [(CacheConfig, 'max_prefill_token_num'), (PytorchEngineConfig, 'prefill_interval')]:
+        params = signature(config).parameters
+        positionals = [name for name, param in params.items() if param.kind == param.POSITIONAL_OR_KEYWORD]
+        assert positionals[positionals.index('cache_max_entry_count') + 1] == after_ratio
+        assert 'kv_cache_vmm' not in positionals and 'kv_cache_vmm_safety_margin' not in positionals
+    assert CacheConfig(1, 64, 0, 16, 64, 1, -1, 0.8, 2048).max_prefill_token_num == 2048
+
+
 def test_growth_maps_only_new_row_prefixes():
     driver = FakeDriver()
-    rows = VirtualRows(driver, 3, 170)
-    assert rows.row_stride == 192 and rows.reserved_bytes == 576
+    rows = VirtualRows(driver, 3, 1, 170)
+    assert rows.row_stride == 170 and rows.reserved_bytes == 512
     rows.grow(17)
     assert rows.committed_bytes == 192
     assert not driver.pending_zeros
     original = dict(driver.mappings)
-    rows.grow(40)  # No additional physical page is needed.
+    rows.grow(18)  # No additional physical page is needed.
     assert driver.mappings == original
     rows.grow(100)
-    assert rows.committed_bytes == 384
+    assert rows.committed_bytes == 448
     assert all(driver.mappings[key] == value for key, value in original.items())
     with pytest.raises(ValueError):
-        rows.grow(193)
+        rows.grow(171)
     rows.close()
     rows.close()  # Idempotent teardown.
     assert not driver.reservations
@@ -144,7 +160,7 @@ def test_vmm_wakeup_rejected_before_backend_or_worker_side_effects(tags):
 @pytest.mark.parametrize('operation', ['create', 'map', 'access'])
 def test_failed_growth_rolls_back_new_mappings_only(operation):
     driver = FakeDriver()
-    rows = VirtualRows(driver, 3, 192)
+    rows = VirtualRows(driver, 3, 1, 192)
     rows.grow(32)
     old_mappings, old_handles = dict(driver.mappings), dict(driver.handles)
     driver.failure = operation
@@ -160,7 +176,7 @@ def test_failed_growth_rolls_back_new_mappings_only(operation):
 
 def test_failed_synchronization_retains_mapping_ownership_for_cleanup(monkeypatch):
     driver = FakeDriver()
-    rows = VirtualRows(driver, 3, 192)
+    rows = VirtualRows(driver, 3, 1, 192)
     rows.grow(32)
     synchronize = driver.synchronize
     monkeypatch.setattr(driver, 'synchronize', Mock(side_effect=RuntimeError('synchronization failed')))
@@ -180,8 +196,8 @@ def make_plan():
     return BlockCachePlan(specs, PackedBlockCacheLayout(specs, 3), 2)
 
 
-def test_packed_views_keep_capacity_and_strides(monkeypatch):
-    from lmdeploy.pytorch.backends.cuda.cache import CudaBlockCacheCopy
+@pytest.fixture
+def cpu_vmm(monkeypatch):
     from lmdeploy.pytorch.engine.cache_engine import vmm
     driver = FakeDriver()
     driver.granularity = 256
@@ -189,30 +205,144 @@ def test_packed_views_keep_capacity_and_strides(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
     monkeypatch.setattr(torch, 'as_tensor',
                         lambda owner, **_: torch.empty(owner.rows.reserved_bytes, dtype=torch.uint8))
-    allocation = allocate_packed_vmm(make_plan(), 5, 1)
+    return driver
+
+
+def make_mixed_plan():
+    from lmdeploy.pytorch.backends.cuda.cache import CudaCacheBackend
+    aux = CacheTensorSpec('aux', CacheDesc([3], torch.float32), consumer_rows=(0, 1), per_row_contiguous=True)
+    specs = (*make_plan().tensor_specs, aux)
+    return BlockCachePlan(specs, CudaCacheBackend.build_block_layout(specs, num_layers=3), 2)
+
+
+def test_partial_initialization_releases_all_pools(cpu_vmm, monkeypatch):
+    as_tensor = torch.as_tensor
+
+    def fail_second_pool(owner, **kwargs):
+        if len(cpu_vmm.reservations) == 2:
+            raise RuntimeError('injected storage import failure')
+        return as_tensor(owner, **kwargs)
+
+    monkeypatch.setattr(torch, 'as_tensor', fail_second_pool)
+    with pytest.raises(RuntimeError, match='injected storage import'):
+        allocate_vmm(make_mixed_plan(), 7, 1)
+    assert not cpu_vmm.reservations and not cpu_vmm.mappings and not cpu_vmm.handles
+
+
+def test_packed_views_keep_capacity_and_strides(cpu_vmm):
+    from lmdeploy.pytorch.backends.cuda.cache import CudaBlockCacheCopy
+    allocation = allocate_vmm(make_plan(), 5, 1)
     views = allocation.allocation.tensor_views
     signatures = [(tensor.data_ptr(), tensor.shape, tensor.stride()) for tensor in views]
     assert views[0].shape == (3, 10, 2, 3)
     assert views[1].shape == (3, 10, 2, 2)
     assert all(pool.tensor.is_contiguous() for pool in allocation.allocation.pools)
-    # The existing CUDA-copy builder accepts row pools, no new kernel needed.
+    # The existing CUDA-copy builder accepts the original plan pools, no new kernel needed.
     CudaBlockCacheCopy(allocation.allocation, num_logical_blocks=5, pages_per_block=2)
-    assert allocation.storage.committed_bytes == 3 * 256
-    allocation.commit(5)
-    assert allocation.storage.committed_bytes == 3 * 512
+    assert allocation.committed_bytes == 3 * 256
+    commit_capacity([allocation], 5)
+    assert allocation.committed_bytes == 4 * 256
     assert signatures == [(tensor.data_ptr(), tensor.shape, tensor.stride()) for tensor in views]
-    allocation.storage.close()
+    allocation.storages[0].close()
+
+
+@pytest.mark.parametrize(('row_count', 'bytes_per_block', 'capacity'), [
+    (5, 3, 3), (4, 7, 21), (3, 65, 7), (1, 13, 25), (3, 16, 12),
+])
+def test_growth_matches_union_of_pages(row_count, bytes_per_block, capacity):
+    driver = FakeDriver()
+    rows = VirtualRows(driver, row_count, bytes_per_block, capacity)
+    page = driver.granularity
+    for blocks in range(1, capacity + 1):
+        expected_pages = {
+            (row * bytes_per_block * capacity + byte) // page
+            for row in range(row_count) for byte in range(blocks * bytes_per_block)
+        }
+        rows.grow(blocks)
+        actual_pages = {
+            (start - rows.address + offset) // page
+            for start, (size, _) in driver.mappings.items() for offset in range(0, size, page)
+        }
+        assert actual_pages == expected_pages
+        assert rows.cost(blocks) == rows.committed_bytes == len(expected_pages) * page
+    rows.close()
+
+
+@pytest.mark.parametrize('kernel_block_size', [256, 128])
+def test_v4_composite_cache_matches_plan_after_growth(cpu_vmm, kernel_block_size):
+    from lmdeploy.pytorch.backends.cuda.v4_compressor import TritonV4CompressorImpl, _get_v4_packed_index_cache_views
+    from lmdeploy.pytorch.engine.cache_engine.engine import CacheEngine
+    from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+    from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
+
+    config = CacheConfig(1, 256, 0, 7, kernel_block_size=kernel_block_size,
+                         kv_cache_vmm=True, kv_cache_vmm_reserved_blocks=7)
+    model = SimpleNamespace(use_standard_kv_cache=False, num_layers=3)
+    indexer = TritonV4CompressorImpl(4, False, 64, is_indexer=True)
+    compressor = TritonV4CompressorImpl(128, False, 64)
+
+    def requests(ctx):
+        row_request = BlockCacheRequest('aux', (5,), torch.int16)
+        return (*indexer.get_block_cache_requests(ctx.geometry), *compressor.get_block_cache_requests(ctx.geometry),
+                *indexer.get_block_cache_requests(ctx.geometry), row_request)
+
+    plan = build_block_cache_plan(model, config, 1, requests, routed_experts_shape=(3, 2))
+    engine = object.__new__(CacheEngine)
+    engine.cache_config = config
+    engine.block_cache_plan = plan
+    engine.allocate_gpu_cache()
+    engine.allocate_cpu_cache()
+    engine._build_swap_pairs()
+    engine._build_block_copy()
+    reference = plan.allocate(7, device='cpu')
+    allocation = engine.vmm_allocation
+
+    def metadata(tensor):
+        return tensor.shape, tensor.stride(), tensor.dtype, tensor.storage_offset()
+
+    for pool, expected in zip(allocation.allocation.pools, reference.pools, strict=True):
+        assert (metadata(pool.tensor), pool.entry_axis, pool.transfer_ranges) == (
+            metadata(expected.tensor), expected.entry_axis, expected.transfer_ranges)
+    for tensor, expected in zip(allocation.allocation.tensor_views, reference.tensor_views, strict=True):
+        assert metadata(tensor) == metadata(expected)
+
+    index = engine.block_caches.row(indexer.block_cache_name, 1)
+    values, scales = _get_v4_packed_index_cache_views(index, 64)
+    assert index.is_contiguous() and values.data_ptr() == index.data_ptr()
+    scales[0].fill_(3)
+    addresses = [tensor.data_ptr() for tensor in allocation.allocation.tensor_views]
+    before = allocation.committed_bytes
+    commit_capacity([allocation], 5)
+    config.num_gpu_blocks = 5
+    assert before < allocation.committed_bytes == allocation.cost(5)
+    assert addresses == [tensor.data_ptr() for tensor in allocation.allocation.tensor_views]
+    assert scales[0].eq(3).all()
+    assert engine.routed_experts_cache.shape == (5, 256, 3, 2)
+    assert engine.routed_experts_cache.data_ptr() == allocation.allocation.pools[-1].tensor.data_ptr()
+    assert allocation.committed_bytes == sum(size for size, _ in cpu_vmm.mappings.values())
+
+
+def test_vmm_pools_cannot_be_registered_externally(cpu_vmm):
+    from lmdeploy.pytorch.engine.cache_engine.engine import CacheEngine
+    engine = object.__new__(CacheEngine)
+    engine.cache_config = CacheConfig(1, 64, 0, 7, kv_cache_vmm=True, kv_cache_vmm_reserved_blocks=7)
+    engine.block_cache_plan = make_plan()
+    engine.allocate_gpu_cache()
+    with pytest.raises(NotImplementedError, match='registration'):
+        _ = engine.connector_kv_caches
+    with pytest.raises(NotImplementedError, match='registration'):
+        engine.p2p_initialize(None)
 
 
 def test_common_capacity_accounts_for_target_draft_rounding():
-    target = VMMCacheAllocation(None, VirtualRows(FakeDriver(), 3, 640), 20, 32, 1)
-    draft = VMMCacheAllocation(None, VirtualRows(FakeDriver(), 2, 640), 10, 64, 1)
+    target = VMMCacheAllocation(None, (VirtualRows(FakeDriver(), 3, 20, 32),))
+    draft = VMMCacheAllocation(None, (VirtualRows(FakeDriver(), 2, 10, 64),))
     # N=6 costs 3*128 + 2*64 = 512; N=7 costs 3*192 + 2*128 = 832.
     assert fit_capacity([target, draft], 700, 30, 2) == 6
     with pytest.raises(RuntimeError, match='minimum'):
         fit_capacity([target, draft], 100, 30, 2)
-    target.storage.close()
-    draft.storage.close()
+    target.storages[0].close()
+    draft.storages[0].close()
 
 
 @pytest.mark.parametrize('overrides', [dict(device_type='ascend'), dict(num_cpu_blocks=1),
@@ -224,8 +354,10 @@ def test_vmm_rejects_unsupported_configuration(overrides):
         validate_vmm_config(cache, DistConfig(), MiscConfig(), 'uni')
 
 
-@pytest.mark.parametrize('failure', [False, True])
-def test_finalize_publishes_only_after_all_commits(monkeypatch, failure):
+@pytest.mark.parametrize(('failure', 'explicit', 'expected'), [
+    (False, 0, 9), (True, 0, 0), (False, 12, 12), (False, 30, 0),
+])
+def test_finalize_publishes_only_after_all_commits(monkeypatch, failure, explicit, expected):
     from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
@@ -235,57 +367,64 @@ def test_finalize_publishes_only_after_all_commits(monkeypatch, failure):
     monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda: 200)
     configs = [CacheConfig(8, 64, 0, 30, kv_cache_vmm=True, kv_cache_vmm_reserved_blocks=30,
                            kv_cache_vmm_safety_margin=0, num_reserved_gpu_blocks=1) for _ in range(2)]
-    target = VMMCacheAllocation(None, VirtualRows(FakeDriver(), 3, 640), 20, 30, 1)
-    draft = VMMCacheAllocation(None, VirtualRows(FakeDriver(), 2, 640), 10, 30, 1)
-    for allocation in (target, draft):
-        allocation.storage.grow(allocation.block_bytes_per_row)
+    target = VMMCacheAllocation(None, (VirtualRows(FakeDriver(), 3, 20, 32),))
+    draft = VMMCacheAllocation(None, (VirtualRows(FakeDriver(), 2, 10, 64),))
+    commit_capacity([target, draft], 1)
     engine, draft_engine = [SimpleNamespace(cache_config=config, vmm_allocation=allocation)
                             for config, allocation in zip(configs, (target, draft))]
     executor = object.__new__(UniExecutor)
     executor.cache_config = configs[0]
     executor.model_agent = SimpleNamespace(cache_engine=engine, spec_agent=SimpleNamespace(cache_engine=draft_engine))
     executor._vmm_runtime_headroom = 200
-    executor._vmm_explicit_capacity = 0
+    executor._vmm_explicit_capacity = explicit
+    if explicit:
+        configs[0].kv_cache_vmm_reserved_blocks = explicit
     if failure:
-        draft.storage.driver.failure = 'create'
-        with pytest.raises(RuntimeError, match='injected'):
+        draft.storages[0].driver.failure = 'create'
+    if not expected:
+        with pytest.raises(RuntimeError, match='injected' if failure else 'Explicit num_gpu_blocks'):
             executor.finalize_vmm_capacity()
         assert [config.num_gpu_blocks for config in configs] == [30, 30]
+        assert target.storages[0].committed_blocks == draft.storages[0].committed_blocks == 1
+        assert target.committed_bytes == 192 and draft.committed_bytes == 128
     else:
         executor.finalize_vmm_capacity()
-        assert [config.num_gpu_blocks for config in configs] == [9, 9]
-        assert all(config.kv_cache_vmm_reserved_blocks == 30 for config in configs)
-    target.storage.close()
-    draft.storage.close()
+        assert [config.num_gpu_blocks for config in configs] == [expected, expected]
+        assert configs[0].kv_cache_vmm_reserved_blocks == (explicit or 30)
+    target.storages[0].close()
+    draft.storages[0].close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA VMM and CUDA Graphs')
-def test_cuda_graph_survives_physical_growth():
+@pytest.mark.parametrize('plan_factory', [make_plan, make_mixed_plan])
+def test_cuda_graph_survives_physical_growth(plan_factory):
     from lmdeploy.pytorch.engine.cache_engine.vmm import CudaVMMDriver
-    capacity = CudaVMMDriver(torch.cuda.current_device()).granularity // 64 * 2
-    allocation = allocate_packed_vmm(make_plan(), capacity, 1)
-    cache = allocation.allocation.tensor_views[0]
-    pointer, strides = cache.data_ptr(), cache.stride()
-    cache[:, 0].fill_(7)
+    capacity = CudaVMMDriver(torch.cuda.current_device()).granularity // 24 * 2 + 1
+    allocation = allocate_vmm(plan_factory(), capacity, 1)
+    caches = allocation.allocation.tensor_views
+    signatures = [(cache.data_ptr(), cache.stride()) for cache in caches]
+    for cache in caches:
+        cache[:, 0].fill_(7)
     index = torch.zeros(1, dtype=torch.long, device='cuda')
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
-            result = cache.index_select(1, index)
+            results = [cache.index_select(1, index) for cache in caches]
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result = cache.index_select(1, index)
+        results = [cache.index_select(1, index) for cache in caches]
     torch.cuda.synchronize()
-    committed_before = allocation.storage.committed_bytes
-    allocation.commit(capacity)
-    assert allocation.storage.committed_bytes > committed_before
-    assert cache.data_ptr() == pointer and cache.stride() == strides
-    assert torch.all(cache[:, 0] == 7)
-    assert torch.all(cache[:, -1] == 0)
-    cache[:, -1].fill_(11)
-    index.fill_(cache.shape[1] - 1)
+    committed_before = allocation.committed_bytes
+    commit_capacity([allocation], capacity)
+    assert allocation.committed_bytes > committed_before
+    assert signatures == [(cache.data_ptr(), cache.stride()) for cache in caches]
+    for cache in caches:
+        assert torch.all(cache[:, 0] == 7)
+        assert torch.all(cache[:, -1] == 0)
+        cache[:, -1].fill_(11)
+    index.fill_(caches[0].shape[1] - 1)
     graph.replay()
     torch.cuda.synchronize()
-    assert torch.all(result == 11)
+    assert all(torch.all(result == 11) for result in results)

@@ -6,11 +6,12 @@ the scheduler is given the committed logical capacity only after warmup.
 No compute kernels or PyTorch allocator replacement are involved.
 """
 import ctypes as ct
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 
 import torch
 
-from .layout import CacheAllocation, CachePool, PackedBlockCacheLayout, _packed_transfer_ranges
+from .layout import CacheAllocation
 
 
 def round_up(value: int, alignment: int) -> int:
@@ -106,70 +107,81 @@ class VirtualRows:
     storage lifetime, including model views retained by CUDA Graphs.
     """
 
-    def __init__(self, driver, rows: int, row_bytes: int):
-        if rows <= 0 or row_bytes <= 0:
-            raise ValueError('KV VMM requires positive row count and row capacity.')
+    def __init__(self, driver, rows: int, bytes_per_block: int, capacity: int):
+        if min(rows, bytes_per_block, capacity) < 1:
+            raise ValueError('KV VMM requires positive storage dimensions.')
         self.driver = driver
-        self.rows = rows
-        self.row_stride = round_up(row_bytes, driver.granularity)
-        self.reserved_bytes = rows * self.row_stride
-        self.mapped_per_row = 0
+        self.bytes_per_block = bytes_per_block
+        self.capacity = capacity
+        self.row_stride = bytes_per_block * capacity
+        page = driver.granularity
+        self.reserved_bytes = round_up(rows * self.row_stride, page)
+        # A page crossing two rows belongs to the later row. Its prefix needs
+        # the page even for one block. This preserves the plan's dense strides.
+        self.row_starts = tuple(i * self.row_stride for i in range(rows))
+        self.page_starts = tuple(start // page * page for start in self.row_starts)
+        self.page_limits = (*self.page_starts[1:], self.reserved_bytes)
+        self.committed_blocks = 0
         self.mappings = []
         self.address = driver.reserve(self.reserved_bytes)
 
+    def _page_ends(self, blocks: int):
+        if not blocks:
+            return self.page_starts
+        prefix = blocks * self.bytes_per_block
+        return tuple(min(limit, round_up(start + prefix, self.driver.granularity))
+                     for start, limit in zip(self.row_starts, self.page_limits))
+
+    def cost(self, blocks: int) -> int:
+        return sum(self._page_ends(blocks)) - sum(self.page_starts)
+
     @property
     def committed_bytes(self):
-        return self.rows * self.mapped_per_row
+        return self.cost(self.committed_blocks)
 
-    def grow(self, row_bytes: int):
+    def grow(self, blocks: int):
         if not self.address:
             raise RuntimeError('Cannot grow a closed KV VMM reservation.')
-        size = round_up(row_bytes, self.driver.granularity)
-        if not self.mapped_per_row <= size <= self.row_stride:
+        if not self.committed_blocks <= blocks <= self.capacity:
             raise ValueError('VMM growth must remain inside the reserved row capacity.')
-        delta = size - self.mapped_per_row
-        if not delta:
-            return
+        old_ends = self._page_ends(self.committed_blocks)
         previous_mappings = len(self.mappings)
         try:
-            for row in range(self.rows):
-                address = self.address + row * self.row_stride + self.mapped_per_row
-                handle = self.driver.create(delta)
+            for start, end in zip(old_ends, self._page_ends(blocks)):
+                if start == end:
+                    continue
+                address, size = self.address + start, end - start
+                handle = self.driver.create(size)
                 try:
-                    self.driver.map(address, delta, handle)
+                    self.driver.map(address, size, handle)
                 except BaseException:
                     self.driver.release(handle)
                     raise
-                # Keep ownership even if initialization or rollback fails.
-                self.mappings.append((address, delta, handle))
-                self.driver.access_and_zero(address, delta)
-            # CUDA memset may return before device initialization completes.
-            # Consumers can use nonblocking streams, so finish before publishing.
-            self.driver.synchronize()
-        except BaseException:
-            if len(self.mappings) > previous_mappings:
+                self.mappings.append((address, size, handle))
+                self.driver.access_and_zero(address, size)
+            if len(self.mappings) != previous_mappings:
                 self.driver.synchronize()
-            while len(self.mappings) > previous_mappings:
-                address, length, handle = self.mappings[-1]
-                self.driver.unmap(address, length)
-                self.driver.release(handle)
-                self.mappings.pop()
+        except BaseException:
+            self.rollback(previous_mappings, self.committed_blocks)
             raise
-        self.mapped_per_row = size
+        self.committed_blocks = blocks
 
-    def close(self):
-        """Release only after all tensor users and GPU work have finished."""
-        if self.address and self.mappings:
+    def rollback(self, previous_mappings: int, blocks: int):
+        if len(self.mappings) > previous_mappings:
             self.driver.synchronize()
-        while self.mappings:
+        while len(self.mappings) > previous_mappings:
             address, size, handle = self.mappings[-1]
             self.driver.unmap(address, size)
             self.driver.release(handle)
             self.mappings.pop()
+        self.committed_blocks = blocks
+
+    def close(self):
+        """Release only after all tensor users and GPU work have finished."""
         if self.address:
+            self.rollback(0, 0)
             self.driver.free(self.address, self.reserved_bytes)
             self.address = 0
-            self.mapped_per_row = 0
 
     def __del__(self):
         # Driver/context teardown can precede Python teardown. Explicit startup
@@ -192,50 +204,69 @@ class _ArrayOwner:
 @dataclass
 class VMMCacheAllocation:
     allocation: CacheAllocation
-    storage: VirtualRows
-    block_bytes_per_row: int
-    capacity: int
-    committed_blocks: int
+    storages: tuple[VirtualRows, ...]
+
+    @property
+    def committed_bytes(self) -> int:
+        return sum(storage.committed_bytes for storage in self.storages)
 
     def cost(self, blocks: int) -> int:
-        return self.storage.rows * round_up(blocks * self.block_bytes_per_row, self.storage.driver.granularity)
-
-    def commit(self, blocks: int):
-        if not self.committed_blocks <= blocks <= self.capacity:
-            raise ValueError('Invalid KV VMM logical block capacity.')
-        self.storage.grow(blocks * self.block_bytes_per_row)
-        self.committed_blocks = blocks
+        return sum(storage.cost(blocks) for storage in self.storages)
 
 
-def allocate_packed_vmm(plan, capacity: int, initial_blocks: int) -> VMMCacheAllocation:
-    """Allocate a packed cache; static SSM pools remain PyTorch-owned."""
-    layout = plan.layout
-    if not isinstance(layout, PackedBlockCacheLayout) or not layout.tensor_specs or layout.num_layers < 1:
-        raise ValueError('KV VMM currently requires a non-empty PackedBlockCacheLayout.')
+def commit_capacity(allocations, blocks: int):
+    """Grow every pool of the target and draft as one startup transaction."""
+    with ExitStack() as rollback:
+        for allocation in allocations:
+            for storage in allocation.storages:
+                checkpoint = len(storage.mappings), storage.committed_blocks
+                storage.grow(blocks)
+                rollback.callback(storage.rollback, *checkpoint)
+        rollback.pop_all()
+
+
+def allocate_vmm(plan, capacity: int, initial_blocks: int) -> VMMCacheAllocation:
+    """Back the cache plan's owning pools with VMM and preserve all aliases."""
     if not 1 <= initial_blocks <= capacity:
         raise ValueError('Initial KV VMM blocks must fit the reserved capacity.')
+    template = plan.allocate(capacity, device='meta')
+    if not template.nbytes:
+        raise ValueError('KV VMM requires a non-empty block-cache plan.')
     device = torch.cuda.current_device()
     driver = CudaVMMDriver(device)
-    pool_size = sum(spec.desc.aligned_size for spec in layout.tensor_specs)
-    block_bytes = pool_size * plan.kernel_blocks_per_logical_block
-    storage = VirtualRows(driver, layout.num_layers, capacity * block_bytes)
-    storage.grow(initial_blocks * block_bytes)
-    raw = torch.as_tensor(_ArrayOwner(storage), device=f'cuda:{device}')
-    num_pages = capacity * plan.kernel_blocks_per_logical_block
-    pool = raw.as_strided((layout.num_layers, num_pages, pool_size), (storage.row_stride, pool_size, 1))
-    views, offset = [], 0
-    for spec in layout.tensor_specs:
-        desc = spec.desc
-        cache = pool[:, :, offset:offset + desc.size].view(desc.dtype)
-        views.append(cache.view(layout.num_layers, num_pages, *desc.shape))
-        offset += desc.aligned_size
-    allocation = CacheAllocation(
-        # Each row is contiguous even when granularity adds padding between
-        # rows. Existing CUDA block-copy kernels can operate on these pools.
-        pools=tuple(CachePool(row, entry_axis=0, transfer_ranges=_packed_transfer_ranges(layout.tensor_specs))
-                    for row in pool.unbind(0)),
-        tensor_views=tuple(views))
-    return VMMCacheAllocation(allocation, storage, block_bytes, capacity, initial_blocks)
+    buffers = {}
+    storages = []
+    with ExitStack() as cleanup:
+        for pool in template.pools:
+            tensor = pool.tensor
+            if (pool.entry_axis != 1 or tensor.size(1) != capacity * plan.kernel_blocks_per_logical_block
+                    or not tensor.is_contiguous() or tensor.storage_offset()
+                    or tensor.untyped_storage().nbytes() != pool.nbytes):
+                raise ValueError('KV VMM requires dense owning pools with kernel pages on axis 1.')
+            if pool.nbytes:
+                bytes_per_block = pool.nbytes // (tensor.size(0) * capacity)
+                storage = VirtualRows(driver, tensor.size(0), bytes_per_block, capacity)
+                cleanup.callback(storage.close)
+                storage.grow(initial_blocks)
+                buffer = torch.as_tensor(_ArrayOwner(storage), device=f'cuda:{device}')
+                storages.append(storage)
+            else:
+                buffer = torch.empty(0, dtype=torch.uint8, device=f'cuda:{device}')
+            buffers[tensor.untyped_storage()] = buffer
+
+        def materialize(view: torch.Tensor):
+            buffer = buffers[view.untyped_storage()]
+            # set_ uses element offsets/strides of the destination dtype and
+            # shares the buffer's storage (including its CUDA array owner).
+            return buffer.new_empty(0, dtype=view.dtype).set_(
+                buffer.untyped_storage(), view.storage_offset(), view.shape, view.stride())
+
+        allocation = CacheAllocation(
+            pools=tuple(replace(pool, tensor=materialize(pool.tensor)) for pool in template.pools),
+            tensor_views=tuple(materialize(view) for view in template.tensor_views),
+        )
+        cleanup.pop_all()
+    return VMMCacheAllocation(allocation, tuple(storages))
 
 
 def fit_capacity(allocations, budget: int, maximum: int, minimum: int) -> int:

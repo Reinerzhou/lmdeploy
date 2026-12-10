@@ -106,7 +106,7 @@ class UniExecutor(ExecutorBase):
 
     def finalize_vmm_capacity(self):
         """Commit all caches before publishing one shared scheduler capacity."""
-        from lmdeploy.pytorch.engine.cache_engine.vmm import fit_capacity
+        from lmdeploy.pytorch.engine.cache_engine.vmm import commit_capacity, fit_capacity
         torch.cuda.synchronize()
         transient_peak = max(0, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated())
         # Release idle PyTorch blocks before querying physical memory. VMM is
@@ -117,9 +117,11 @@ class UniExecutor(ExecutorBase):
         if self.model_agent.spec_agent.cache_engine is not None:
             engines.append(self.model_agent.spec_agent.cache_engine)
         allocations = [engine.vmm_allocation for engine in engines]
-        committed = sum(allocation.storage.committed_bytes for allocation in allocations)
+        committed = sum(allocation.committed_bytes for allocation in allocations)
         headroom = max(self._vmm_runtime_headroom, transient_peak) + self.cache_config.kv_cache_vmm_safety_margin
-        budget = int((free + committed - headroom) * self.cache_config.cache_max_entry_count)
+        budget = free + committed - headroom
+        if not self._vmm_explicit_capacity:
+            budget = int(budget * self.cache_config.cache_max_entry_count)
         logger.info('KV VMM memory snapshot: driver_free=%d MiB, torch_allocated=%d MiB, '
                     'torch_reserved=%d MiB, transient_peak=%d MiB, KV_budget=%d MiB.',
                     free >> 20, torch.cuda.memory_allocated() >> 20, torch.cuda.memory_reserved() >> 20,
@@ -128,18 +130,15 @@ class UniExecutor(ExecutorBase):
                                 max(2, self.cache_config.num_reserved_gpu_blocks + 1))
         if self._vmm_explicit_capacity and capacity < self._vmm_explicit_capacity:
             raise RuntimeError('Explicit num_gpu_blocks does not fit after KV VMM warmup; startup aborted.')
-        for allocation in allocations:
-            allocation.commit(capacity)
-        # A mapping failure propagates above. No partially committed capacity
-        # may reach the host scheduler or a ready server.
-        torch.cuda.synchronize()
+        commit_capacity(allocations, capacity)
+        # commit_capacity has synchronized every new mapping.
         for engine in engines:
             engine.cache_config.num_gpu_blocks = capacity
         self.cache_config.num_gpu_blocks = capacity
         logger.info('KV VMM finalized: reserved=%d blocks, usable=%d blocks, mapped=%d MiB, headroom=%d MiB.',
                     self.cache_config.kv_cache_vmm_reserved_blocks,
                     capacity - self.cache_config.num_reserved_gpu_blocks,
-                    sum(allocation.storage.committed_bytes for allocation in allocations) >> 20, headroom >> 20)
+                    sum(allocation.committed_bytes for allocation in allocations) >> 20, headroom >> 20)
 
     def start(self, forward_event: asyncio.Event):
         """Start engine loop."""

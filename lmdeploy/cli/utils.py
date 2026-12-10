@@ -556,7 +556,7 @@ class ArgumentHelper:
     @staticmethod
     def kv_cache_vmm(parser):
         parser.add_argument('--kv-cache-vmm', action='store_true',
-                            help='Finalize KV capacity after warmup using CUDA VMM (single GPU, packed KV only).')
+                            help='Finalize KV capacity after warmup using CUDA VMM (single CUDA GPU).')
         parser.add_argument('--kv-cache-vmm-safety-margin', type=int, default=256 * 1024**2,
                             help='Additional free-memory headroom in bytes for KV VMM.')
 

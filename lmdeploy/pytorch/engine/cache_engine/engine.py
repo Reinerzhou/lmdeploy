@@ -119,8 +119,8 @@ class CacheEngine:
         # before reaching this layer, so keep using it here.
         self.vmm_allocation = None
         if self.cache_config.kv_cache_vmm:
-            from .vmm import allocate_packed_vmm
-            self.vmm_allocation = allocate_packed_vmm(
+            from .vmm import allocate_vmm
+            self.vmm_allocation = allocate_vmm(
                 self.block_cache_plan, self.cache_config.kv_cache_vmm_reserved_blocks,
                 max(1, self.cache_config.num_reserved_gpu_blocks))
             self.gpu_allocation = self.vmm_allocation.allocation
@@ -163,7 +163,16 @@ class CacheEngine:
         if 'routed_experts' not in self._block_caches:
             return None
         cache = self._block_caches['routed_experts']
-        return cache.view(self.cache_config.num_gpu_blocks, self.cache_config.block_size, *cache.shape[-2:])
+        num_blocks = self.cache_config.num_gpu_blocks
+        if getattr(self, 'vmm_allocation', None) is not None:
+            num_pages = num_blocks * self.block_cache_plan.kernel_blocks_per_logical_block
+            cache = cache[:, :num_pages]
+        return cache.view(num_blocks, self.cache_config.block_size, *cache.shape[-2:])
+
+    def _exportable_pools(self) -> tuple[CachePool, ...]:
+        if getattr(self, 'vmm_allocation', None) is not None:
+            raise NotImplementedError('External registration of KV VMM reservations is unsupported.')
+        return self.gpu_allocation.pools
 
     @property
     def connector_kv_caches(self) -> Mapping[str, torch.Tensor]:
@@ -177,10 +186,8 @@ class CacheEngine:
         are omitted. The returned mapping is structurally read-only, and callers must not retain its temporary row views
         beyond the cache engine's lifetime.
         """
-        allocation = self.gpu_allocation
-
         connector_caches: dict[str, torch.Tensor] = {}
-        for pool_index, pool in enumerate(allocation.pools):
+        for pool_index, pool in enumerate(self._exportable_pools()):
             if pool.nbytes == 0 or pool.transfer_ranges == ():
                 continue
             if pool.entry_axis != 1:
@@ -195,9 +202,6 @@ class CacheEngine:
 
     def _build_swap_pairs(self):
         """Resolve compatible CPU-to-device cache entries once at build time."""
-        if getattr(self, 'vmm_allocation', None) is not None:
-            self._swap_in_pairs = self._swap_out_pairs = ()
-            return
         cpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.cpu_allocation.pools]
         gpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.gpu_allocation.pools]
 
@@ -311,7 +315,7 @@ class CacheEngine:
         if self.cache_config.block_size != self.cache_config.kernel_block_size:
             raise RuntimeError('PD migration does not support block_size != kernel_block_size.')
 
-        return self.gpu_allocation.pools
+        return self._exportable_pools()
 
     def _get_pd_cache_pool_infos(self) -> tuple[DistServeCachePoolInfo, ...]:
         """Describe the stable local allocation once for every PD link."""
