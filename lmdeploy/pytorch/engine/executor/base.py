@@ -351,6 +351,17 @@ class ExecutorBase:
         max_prefill_token_num = self.cache_config.max_prefill_token_num
         max_batches = self.cache_config.max_batches
         rank_cache_block_sizes = self._get_rank_cache_block_sizes(cache_block_sizes)
+        use_vmm = getattr(self.cache_config, 'kv_cache_vmm', False)
+        preferred_blocks = 16
+        fallback = None
+        if use_vmm:
+            if not rank_cache_block_sizes or min(rank_cache_block_sizes) <= 0:
+                raise ValueError('KV VMM requires a non-empty block-cache plan.')
+            minimum_blocks = max(2, self.cache_config.num_reserved_gpu_blocks + 1)
+            if self.cache_config.num_gpu_blocks:
+                cache_max_entry_count = 1
+                preferred_blocks = min(preferred_blocks, self.cache_config.num_gpu_blocks)
+            preferred_blocks = max(preferred_blocks, minimum_blocks)
         replay_workspace = self._get_replayssm_workspace_size()
         dsa_score_workspace = self._get_dsa_score_workspace_size()
         runtime_cache_size = 0
@@ -365,10 +376,19 @@ class ExecutorBase:
             available_mems = [int((free_mem - runtime_cache_size) * cache_max_entry_count) for free_mem in free_mems]
             # Keep at least a small number of KV blocks after runtime reserve.
             # If not possible, reduce the prefill token budget and try again.
-            if self._get_min_num_gpu_blocks(available_mems, rank_cache_block_sizes) >= 16:
-                break
+            if use_vmm:
+                num_blocks = min(free // size for free, size in
+                                 zip(available_mems, rank_cache_block_sizes, strict=True))
+                # The 16-block tuning target is optional. Retain the largest
+                # feasible prefill in case even one token cannot reach it.
+                if fallback is None and num_blocks >= minimum_blocks:
+                    fallback = runtime_cache_size, max_prefill_token_num
+            else:
+                num_blocks = self._get_min_num_gpu_blocks(available_mems, rank_cache_block_sizes)
+            if num_blocks >= preferred_blocks:
+                return runtime_cache_size, max_prefill_token_num
             max_prefill_token_num = max_prefill_token_num // 2
-        return runtime_cache_size, max_prefill_token_num
+        return fallback or (runtime_cache_size, max_prefill_token_num)
 
     def _adjust_block_size(self):
         """Adjust block_size."""

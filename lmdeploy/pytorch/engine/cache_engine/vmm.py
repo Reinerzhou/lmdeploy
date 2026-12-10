@@ -53,7 +53,6 @@ class CudaVMMDriver:
             'cuMemUnmap': [ptr, size],
             'cuMemSetAccess': [ptr, size, ct.POINTER(_AccessDesc), size],
             'cuMemsetD8_v2': [ptr, ct.c_ubyte, size],
-            'cuCtxSynchronize': [],
         }
         for name, args in signatures.items():
             function = getattr(self.lib, name)
@@ -97,7 +96,16 @@ class CudaVMMDriver:
         self._call('cuMemUnmap', address, size)
 
     def synchronize(self):
-        self._call('cuCtxSynchronize')
+        # The last tensor view may be destroyed by a different host thread.
+        torch.cuda.synchronize(self.device)
+
+
+@dataclass
+class _Mapping:
+    address: int
+    size: int
+    handle: int
+    mapped: bool = False
 
 
 class VirtualRows:
@@ -122,7 +130,8 @@ class VirtualRows:
         self.page_starts = tuple(start // page * page for start in self.row_starts)
         self.page_limits = (*self.page_starts[1:], self.reserved_bytes)
         self.committed_blocks = 0
-        self.mappings = []
+        self.mappings: list[_Mapping] = []
+        self._cleanup_only = False
         self.address = driver.reserve(self.reserved_bytes)
 
     def _page_ends(self, blocks: int):
@@ -140,8 +149,8 @@ class VirtualRows:
         return self.cost(self.committed_blocks)
 
     def grow(self, blocks: int):
-        if not self.address:
-            raise RuntimeError('Cannot grow a closed KV VMM reservation.')
+        if self._cleanup_only:
+            raise RuntimeError('Cannot grow a closed or partially released KV VMM reservation.')
         if not self.committed_blocks <= blocks <= self.capacity:
             raise ValueError('VMM growth must remain inside the reserved row capacity.')
         old_ends = self._page_ends(self.committed_blocks)
@@ -151,13 +160,10 @@ class VirtualRows:
                 if start == end:
                     continue
                 address, size = self.address + start, end - start
-                handle = self.driver.create(size)
-                try:
-                    self.driver.map(address, size, handle)
-                except BaseException:
-                    self.driver.release(handle)
-                    raise
-                self.mappings.append((address, size, handle))
+                mapping = _Mapping(address, size, self.driver.create(size))
+                self.mappings.append(mapping)
+                self.driver.map(address, size, mapping.handle)
+                mapping.mapped = True
                 self.driver.access_and_zero(address, size)
             if len(self.mappings) != previous_mappings:
                 self.driver.synchronize()
@@ -167,17 +173,26 @@ class VirtualRows:
         self.committed_blocks = blocks
 
     def rollback(self, previous_mappings: int, blocks: int):
-        if len(self.mappings) > previous_mappings:
-            self.driver.synchronize()
-        while len(self.mappings) > previous_mappings:
-            address, size, handle = self.mappings[-1]
-            self.driver.unmap(address, size)
-            self.driver.release(handle)
-            self.mappings.pop()
+        try:
+            if any(mapping.mapped for mapping in self.mappings[previous_mappings:]):
+                self.driver.synchronize()
+            while len(self.mappings) > previous_mappings:
+                mapping = self.mappings[-1]
+                if mapping.mapped:
+                    self.driver.unmap(mapping.address, mapping.size)
+                    mapping.mapped = False
+                self.driver.release(mapping.handle)
+                self.mappings.pop()
+        except BaseException:
+            # Preserve the remaining handles for close(). Prefix metadata is
+            # no longer sufficient to decide which addresses may be grown.
+            self._cleanup_only = True
+            raise
         self.committed_blocks = blocks
 
     def close(self):
         """Release only after all tensor users and GPU work have finished."""
+        self._cleanup_only = True
         if self.address:
             self.rollback(0, 0)
             self.driver.free(self.address, self.reserved_bytes)

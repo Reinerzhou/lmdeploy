@@ -52,15 +52,23 @@ def register(router: APIRouter, server_context) -> None:
         os.kill(os.getpid(), signal.SIGTERM)
         return Response(status_code=200)
 
+    def vmm_weight_update_reason():
+        config = getattr(server_context.async_engine, 'backend_config', None)
+        if getattr(config, 'kv_cache_vmm', False):
+            return 'KV VMM requires fixed weights for the serving lifetime.'
+        return None
+
     @router.post('/update_weights',
                  dependencies=[Depends(validate_json_request)])
     def update_params(request: UpdateParamsRequest,
                       raw_request: Request = None):
         """Update weights for the model."""
+        if reason := vmm_weight_update_reason():
+            return create_error_response(HTTPStatus.BAD_REQUEST, reason)
         server_context.async_engine.engine.update_params(request)
         return JSONResponse(content=None)
 
-    def _check_pytorch_backend_for_disagg_weight_update():
+    def _check_pytorch_backend_for_disagg_weight_update(*, teardown=False):
         """Disaggregated weight-update endpoints are PyTorch-backend only for
         now."""
         backend = getattr(server_context.async_engine, 'backend', None)
@@ -69,6 +77,8 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.NOT_IMPLEMENTED,
                 f'Disaggregated weight-update endpoints require backend="pytorch", got {backend!r}.'
             )
+        if not teardown and (reason := vmm_weight_update_reason()):
+            return JSONResponse(content={'success': False, 'message': reason}, status_code=HTTPStatus.BAD_REQUEST)
         return None
 
     @router.get('/update_weights_from_ipc', response_model=UpdateWeightsFromIPCStatus)
@@ -78,10 +88,13 @@ def register(router: APIRouter, server_context) -> None:
         backend = getattr(async_engine, 'backend', None)
         backend_config = getattr(async_engine, 'backend_config', None)
         device_type = getattr(backend_config, 'device_type', None)
+        reason = vmm_weight_update_reason()
         if backend != 'pytorch' or device_type != 'cuda':
+            reason = 'checkpoint-engine IPC updates require backend="pytorch" and device_type="cuda".'
+        if reason:
             return UpdateWeightsFromIPCStatus(
                 ready=False,
-                message='checkpoint-engine IPC updates require backend="pytorch" and device_type="cuda".',
+                message=reason,
                 backend=backend,
                 device_type=device_type,
                 is_sleeping=async_engine.is_sleeping,
@@ -187,7 +200,7 @@ def register(router: APIRouter, server_context) -> None:
             request: DestroyWeightsUpdateGroupRequest,
             raw_request: Request = None):
         """Tear down a previously initialized weights-update group."""
-        err = _check_pytorch_backend_for_disagg_weight_update()
+        err = _check_pytorch_backend_for_disagg_weight_update(teardown=True)
         if err is not None:
             return err
         success, message = await server_context.async_engine.engine.destroy_weights_update_group(

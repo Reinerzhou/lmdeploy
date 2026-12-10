@@ -33,8 +33,10 @@ headroom = max(主线 runtime 估算, 预热期间 PyTorch 峰值分配量 − �
 自动模式预算 = 可用物理预算 × cache_max_entry_count
 ```
 
-显式设置 `num_gpu_blocks` 时，按指定块数的实际页成本检查可用物理预算。
-容量不足会中止启动。启动日志中的 `reserved` 是虚拟上界，`mapped` 是实际映射量，
+自动模式在预估容量达不到 16 块时，保留能容纳系统保留块及可调度块的最大候选 prefill。
+显式设置 `num_gpu_blocks` 时，预热前的 prefill 估算忽略自动分配比例，
+预热后按指定块数的实际页成本检查可用物理预算。容量不足会中止启动。
+启动日志中的 `reserved` 是虚拟上界，`mapped` 是实际映射量，
 `usable` 是扣除系统保留块后可调度的块数。服务运行期间保持该容量。
 
 ## 适用范围
@@ -45,7 +47,8 @@ headroom = max(主线 runtime 估算, 预热期间 PyTorch 峰值分配量 − �
 
 当前要求启用 warmup，并关闭 CPU swap、prefix caching、外部 KV 传输、MemDecode 和
 empty-init。模型权重和 KV 在服务期间保持驻留。管理接口会在变更服务状态前拒绝
-sleep/wakeup，外部注册接口会在导出 VMM 地址前拒绝请求。
+sleep/wakeup。权重更新请求返回 HTTP 400，IPC 就绪查询返回 `ready=false` 和原因。
+外部注册接口会在导出 VMM 地址前拒绝请求。
 
 ## 验证
 

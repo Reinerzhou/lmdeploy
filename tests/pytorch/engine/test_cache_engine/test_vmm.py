@@ -184,10 +184,64 @@ def test_failed_synchronization_retains_mapping_ownership_for_cleanup(monkeypatc
         rows.grow(100)
     # Capacity was never published, but all handles remain owned for teardown.
     assert rows.committed_bytes == 192
-    assert {handle for _, _, handle in rows.mappings} == set(driver.handles)
+    assert {mapping.handle for mapping in rows.mappings} == set(driver.handles)
+    with pytest.raises(RuntimeError, match='partially released'):
+        rows.grow(32)
     monkeypatch.setattr(driver, 'synchronize', synchronize)
     rows.close()
     assert not driver.handles and not driver.mappings and not driver.reservations
+
+
+@pytest.mark.parametrize('operation', ['map', 'unmap'])
+def test_release_failure_can_be_cleaned_up_on_retry(monkeypatch, operation):
+    driver = FakeDriver()
+    rows = VirtualRows(driver, 2, 1, 192)
+    rows.grow(32)
+    release = driver.release
+
+    def fail_release(_):
+        raise RuntimeError('release failed')
+
+    monkeypatch.setattr(driver, 'release', fail_release)
+    if operation == 'map':
+        driver.failure = 'map'
+        with pytest.raises(RuntimeError, match='release failed'):
+            rows.grow(100)
+    else:
+        with pytest.raises(RuntimeError, match='release failed'):
+            rows.close()
+    monkeypatch.setattr(driver, 'release', release)
+    rows.close()
+    assert not driver.handles and not driver.mappings and not driver.reservations
+
+
+def test_vmm_synchronizes_owning_device(monkeypatch):
+    from lmdeploy.pytorch.engine.cache_engine.vmm import CudaVMMDriver
+    driver = object.__new__(CudaVMMDriver)
+    driver.device = 2
+    monkeypatch.setattr(driver, '_call', Mock())
+    synchronize = Mock()
+    monkeypatch.setattr(torch.cuda, 'synchronize', synchronize)
+    driver.synchronize()
+    synchronize.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(('blocks', 'fraction', 'free', 'vocab', 'expected_tokens'), [
+    (8, 0.01, 1024, 1, 64),    # An explicit target fits despite the low automatic-sizing fraction.
+    (100, 0.01, 2048, 1, 64),  # A large request is checked against the measured post-warmup budget.
+    (0, 0.8, 800, 1, 64),      # A valid small cache cannot reach the preferred 16 blocks even at one token.
+    (0, 0.8, 2400, 20, 16),    # The largest prefill estimate is too large; a smaller one fits.
+])
+def test_vmm_prefill_sizing_before_warmup(blocks, fraction, free, vocab, expected_tokens):
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase, _WorkerCachePlanSizes
+
+    executor = object.__new__(ExecutorBase)
+    executor.cache_config = CacheConfig(1, 64, 0, blocks, cache_max_entry_count=fraction,
+                                        max_prefill_token_num=64, kv_cache_vmm=True)
+    executor.model_config = SimpleNamespace(mla_index_topk=None, enable_replayssm=False, vocab_size=vocab)
+    free_after_runtime = executor._reserve_runtime_mem([free], [_WorkerCachePlanSizes(target=64)], None)
+    assert executor.cache_config.max_prefill_token_num == expected_tokens
+    assert free_after_runtime == [free - (expected_tokens + 2) * vocab * 2]
 
 
 def make_plan():

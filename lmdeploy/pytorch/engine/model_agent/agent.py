@@ -2410,7 +2410,7 @@ class BaseModelAgent:
     def release(self):
         """release."""
         if self._uses_kv_vmm:
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(self.stream.device)
         self._shutdown_kv_connector()
         self.reset_graph_runner()
         if self._checkpoint_engine_zmq_ctx is not None:

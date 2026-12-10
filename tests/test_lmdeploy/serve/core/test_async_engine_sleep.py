@@ -61,11 +61,11 @@ def test_vmm_wakeup_rejected_before_public_state_changes(wakeup_tags):
     assert_unchanged(engine, sessions, tags)
 
 
-async def request(app, method, path, query=''):
+async def request(app, method, path, query='', body=None):
     messages = []
 
     async def receive():
-        return {'type': 'http.request', 'body': b'{}', 'more_body': False}
+        return {'type': 'http.request', 'body': json.dumps(body or {}).encode(), 'more_body': False}
 
     async def send(message):
         messages.append(message)
@@ -130,3 +130,29 @@ def test_non_vmm_sleep_and_wakeup_still_gate_inference(level):
         assert await request(app, 'POST', '/v1/chat/completions') == (200, {'served': True})
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(('method', 'path', 'body'), [
+    ('GET', '/update_weights_from_ipc', None),
+    ('POST', '/update_weights', {'serialized_named_tensors': {}}),
+    ('POST', '/update_weights_from_ipc', {'zmq_handles': {}}),
+    ('POST', '/init_weights_update_group',
+     {'master_address': 'localhost', 'master_port': 12345, 'rank_offset': 0, 'world_size': 1, 'group_name': 'test'}),
+    ('POST', '/update_weights_from_distributed', {'names': [], 'dtypes': [], 'shapes': [], 'group_name': 'test'}),
+])
+def test_http_vmm_weight_update_capability(method, path, body):
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    engine = make_engine(True)
+    backend = object.__new__(Engine)
+    backend.cache_config = engine.backend_config
+    backend.executor = Mock()
+    backend.executor.get_checkpoint_engine_status.return_value = []
+    engine.engine = backend
+
+    status, response = asyncio.run(request(make_app(engine), method, path, body=body))
+    assert status == (200 if method == 'GET' else 400)
+    assert 'KV VMM' in response['message']
+    if method == 'GET':
+        assert response['ready'] is False
+    assert not backend.executor.mock_calls
