@@ -114,7 +114,8 @@ def make_inputs(batch=2, device='cpu'):
 
 
 class ReferenceCursor:
-    """CPU oracle for committed state identity, with no CUDA kernel dependency."""
+    """CPU oracle for committed state identity, with no CUDA kernel
+    dependency."""
     def advance(self, state, request_ids, consumed, width=None):
         current = state.output_state_ids.gather(1, (consumed - 1)[:, None]).squeeze(1)
         outputs = torch.stack([bank[bank != selected][:width] for bank, selected in zip(state.state_ids, current)])
@@ -240,7 +241,10 @@ def test_mixed_proposals_never_verify_reserved_slots_after_merge_or_reindex():
 
 @pytest.mark.parametrize('incoming,limit', [(0, 3), (3, 0), (1, 3), (3, 2), (3, 3)])
 def test_greedy_target_tokens_match_serial_decode(incoming, limit):
-    """Target transition f(x)=x+1. One row matches; the other misses immediately."""
+    """Target transition f(x)=x+1.
+
+    One row matches; the other misses immediately.
+    """
     import asyncio
 
     from lmdeploy.pytorch.backends.default.rejection_sampling import torch_greedy_rejection_sample

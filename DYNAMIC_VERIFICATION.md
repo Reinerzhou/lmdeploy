@@ -30,12 +30,12 @@ lmdeploy serve api_server /models/target --backend pytorch --language-model-only
   --speculative-draft-batch-sizes '[[4,3],[8,2],[16,0]]'
 ```
 
-| 配置 | draft | target 验证 |
-| --- | --- | --- |
-| 只设 `num_speculative_tokens` | 固定 K | 固定 K |
-| 只加 `verification_batch_sizes` | 固定 K | 查验证表 |
-| 只加 `draft_batch_sizes` | 查生成表 | 查同一张表 |
-| 两张表都加 | 查生成表 | 查验证表 |
+| 配置                            | draft    | target 验证 |
+| ------------------------------- | -------- | ----------- |
+| 只设 `num_speculative_tokens`   | 固定 K   | 固定 K      |
+| 只加 `verification_batch_sizes` | 固定 K   | 查验证表    |
+| 只加 `draft_batch_sizes`        | 查生成表 | 查同一张表  |
+| 两张表都加                      | 查生成表 | 查验证表    |
 
 两张表均使用递增的正整数 batch 上界，K 为 `0..num_speculative_tokens` 的整数。
 两表并用时，可用 `--speculative-verification-batch-sizes` 单独指定验证预算。

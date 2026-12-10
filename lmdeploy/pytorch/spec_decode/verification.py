@@ -60,8 +60,8 @@ def verification_query_lengths(verify_policy, draft_policy, default_width):
 def select_verification_inputs(inputs, extra_inputs, length: int):
     """Create an execution view without modifying retained full-width drafts.
 
-    Rejection counts refer only to this verification window. Unverified draft
-    suffixes never participate in acceptance or history/state advancement.
+    Rejection counts refer only to this verification window. Unverified draft suffixes never participate in acceptance
+    or history/state advancement.
     """
     if not inputs.is_decoding:
         return inputs, extra_inputs
