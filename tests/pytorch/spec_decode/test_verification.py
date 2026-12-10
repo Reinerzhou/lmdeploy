@@ -25,7 +25,7 @@ def test_batch_policy_boundaries(batch, expected):
     assert policy.query_lengths == (4, 3, 2)
 
 
-@pytest.mark.parametrize('buckets', [[], [[0, 1]], [[4, 0]], [[4, 4]], [[4, 2], [4, 1]],
+@pytest.mark.parametrize('buckets', [[], [[0, 1]], [[4, -1]], [[4, 4]], [[4, 2], [4, 1]],
                                      [[4, 2], [2, 1]], [[True, 1]], [[4]], [[4, 1.0]]])
 def test_invalid_policy_rejected(buckets):
     with pytest.raises(ValueError):
@@ -191,3 +191,119 @@ def test_first_verification_after_prefill_preserves_kv_length_bounds(prompt_leng
     assert execution.sum_kv_seqlen == int(actual_kv_lengths.sum())
     assert execution.max_kv_seqlen == int(actual_kv_lengths.max())
     assert execution.input_ids.numel() == batch * (length + 1)
+
+
+@pytest.mark.parametrize('method', ['deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'dspark'])
+def test_dynamic_draft_cli(method):
+    from argparse import ArgumentParser
+
+    from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
+    parser = ArgumentParser()
+    ArgumentHelper.add_spec_group(parser)
+    args = parser.parse_args(['--speculative-algorithm', method, '--speculative-num-draft-tokens', '3',
+                              '--speculative-draft-batch-sizes', '[[2,3],[4,0]]',
+                              '--speculative-verification-batch-sizes', '[[1,2],[4,1]]'])
+    config = get_speculative_config(args)
+    assert BatchVerificationPolicy.from_config(config, 'draft_batch_sizes').select(3) == 0
+    assert BatchVerificationPolicy.from_config(config, 'verification_batch_sizes').select(3) == 1
+
+
+def test_mixed_proposals_never_verify_reserved_slots_after_merge_or_reindex():
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecModelAgentStrategy
+    strategy = ARSpecModelAgentStrategy(3)
+    inputs, extras = make_inputs(batch=1)
+    inputs.ssm_state_meta = None
+    steps = ARSpecStepInputs(_num_spec_tokens=3)
+    delta = SamplingInputsDelta(num_ignore_eos=torch.zeros(1, dtype=torch.long),
+                                random_offsets=torch.zeros(1, dtype=torch.long))
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecStoppingCriteria
+    stopping = ARSpecStoppingCriteria(torch.tensor([100]))
+    for length in (3, 0):
+        drafts = extras.clone(output_draft_token_ids=torch.arange(length).reshape(1, length))
+        host = strategy.make_extra_outputs(drafts)
+        assert host.draft_token_ids.size(1) == 3
+        steps.merge_prefill(inputs.clone(is_decoding=False, mrope_pos_ids=None), drafts, stopping, delta,
+                            torch.tensor([7]), None, host)
+    steps.reindex(ModelInputsDelta(torch.tensor([1, 0]), None, np.array([1, 0]), 4, 108, 216))
+    execution, verified = select_verification_inputs(steps.model_inputs, steps.extra_inputs, 3)
+    assert execution.input_ids.tolist() == [[7, 7]]
+    assert verified.output_draft_token_ids.shape == (2, 0)
+    # Both rows can grow a fresh window immediately, including the row with no previous proposal.
+    proposals = verified.clone(num_rejected_tokens=torch.tensor([0, 0]),
+                               output_draft_token_ids=torch.tensor([[3, 4], [5, 6]]))
+    steps.step_decode(execution, proposals, steps.stopping_criteria, steps.sampling_delta,
+                      torch.tensor([1, 2]), None, strategy.make_extra_outputs(proposals))
+    execution, verified = select_verification_inputs(steps.model_inputs, steps.extra_inputs, 3)
+    assert execution.input_ids.tolist() == [[1, 3, 4, 2, 5, 6]]
+    assert verified.output_draft_token_ids.tolist() == [[3, 4], [5, 6]]
+
+
+@pytest.mark.parametrize('incoming,limit', [(0, 3), (3, 0), (1, 3), (3, 2), (3, 3)])
+def test_greedy_target_tokens_match_serial_decode(incoming, limit):
+    """Target transition f(x)=x+1. One row matches; the other misses immediately."""
+    import asyncio
+
+    from lmdeploy.pytorch.backends.default.rejection_sampling import torch_greedy_rejection_sample
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+    inputs, extra = make_inputs()
+    retained = torch.tensor([[1, 2, 3, 4], [5, 7, 8, 9]])
+    inputs.input_ids = retained.view(1, -1)
+    extra.output_draft_token_ids = retained[:, 1:1 + incoming]
+    execution, extra = select_verification_inputs(inputs, extra, limit)
+    target_ids = execution.input_ids.flatten() + 1
+    extra.target_logits = torch.nn.functional.one_hot(target_ids, 12).float()
+    agent = object.__new__(SpecModelAgent)
+    agent.guided_helper = GuidedSpecHelper()
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    agent.rejection_sampler = lambda logits, ids, _: torch_greedy_rejection_sample(logits.argmax(-1), ids)
+    sampling = SamplingInputs(batch_size=2, logits_processors=[[], []], max_num_logprobs=1)
+    out = asyncio.run(agent.async_sampling_logits(execution, extra, sampling))
+    count = min(incoming, limit) + 1
+    assert out.output_token_ids[0].tolist() == list(range(2, 2 + count))
+    assert out.output_token_ids[1].tolist() == [6] + [-1] * (count - 1)
+    assert out.num_rejected_tokens.tolist() == [0, count - 1]
+    assert out.next_token_ids.tolist() == [count + 1, 6]
+
+
+def _broadcast_dynamic_widths(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecModelAgentStrategy
+
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        strategy = ARSpecModelAgentStrategy(3)
+        ctx = SimpleNamespace(attn_tp_group=SimpleNamespace(gpu_group=dist.group.WORLD))
+        for verify, draft in [(3, 0), (0, 2), (2, 1)]:
+            inputs = make_dummy_inputs(2, verify + 1, True, device='cpu')
+            extra = ARSpecExtraInputs()
+            if rank == 0:
+                ids = torch.tensor([4, 5])
+                extra.last_token_indices = torch.tensor([0, verify + 1])
+                extra.num_rejected_tokens = torch.tensor([verify, verify])
+                extra.output_token_ids = torch.full((2, verify + 1), -1)
+                extra.output_token_ids[:, 0] = ids
+            else:
+                ids, extra = strategy.make_dummy_next_token(inputs, None, extra)
+            with strategy.broadcast_next_token(ids, extra, ctx):
+                pass
+            assert ids.tolist() == [4, 5]
+            assert extra.output_token_ids.tolist() == [[4] + [-1] * verify, [5] + [-1] * verify]
+            extra.output_draft_token_ids = torch.full((2, draft), rank + 1)
+            with strategy.post_broadcast(extra, ctx):
+                pass
+            assert extra.output_draft_token_ids.tolist() == [[1] * draft] * 2
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason='requires Gloo')
+def test_tp_follower_uses_actual_verification_and_proposal_shapes(tmp_path):
+    from tests.pytorch.distributed_test_utils import spawn_with_timeout
+
+    spawn_with_timeout(_broadcast_dynamic_widths, ((tmp_path / 'rdzv').as_uri(),), timeout=60)

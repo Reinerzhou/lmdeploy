@@ -433,10 +433,12 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            num_draft_tokens = self.config.num_speculative_tokens
-            if num_draft_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                num_accepted_tokens = (batched_outputs.next_token_ids[idx] > -1).sum() - 1
-                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens.item())
+            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+                tokens = batched_outputs.next_token_ids[idx]
+                verified = tokens.numel() - 1  # final slot is the bonus token
+                if verified:
+                    accepted = (tokens > -1).sum().item() - 1
+                    spec_info = dict(num_draft_tokens=verified, num_accepted_tokens=accepted)
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             req_metrics = RequestMetrics(new_token_timestamp,

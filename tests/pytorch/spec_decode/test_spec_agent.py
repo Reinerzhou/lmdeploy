@@ -954,7 +954,7 @@ def test_dflash_proposer_api_uses_explicit_context_not_spec_agent():
     assert proposer.proposal_method == ProposalMethod.DIFFUSION
     assert not hasattr(proposer, 'input_mode')
     assert not hasattr(proposer, 'proposal_mode')
-    assert tuple(ProposalContext.__dataclass_fields__) == ('cache_engine', )
+    assert tuple(ProposalContext.__dataclass_fields__) == ('cache_engine', 'num_draft_tokens')
 
 
 def test_dflash_proposer_requires_explicit_proposal_context():
@@ -1181,3 +1181,37 @@ def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, 
     assert torch.equal(logits.argmax(-1), expected_logits.argmax(-1))
     assert target.visual.encoded_tokens == sum(end - start for start, end in spans if start >= history)
     scheduler.shutdown()
+
+
+@pytest.mark.parametrize('budget', [0, 1, 2, 3])
+def test_mtp_dynamic_budget_limits_forwards_and_keeps_context(budget):
+    from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
+    inputs, extras = _make_non_last_chunk_inputs()
+    inputs.is_chunk = False
+    agent = object.__new__(SpecModelAgent)
+    agent.proposer = _DummyProposer()
+    agent.num_spec_tokens = 3
+    agent.draft_policy = BatchVerificationPolicy(3, [(1, 3), (2, budget)])
+    agent.guided_helper = GuidedSpecHelper()
+    forwards = []
+    agent._forward_impl = lambda x: forwards.append(x.input_ids.clone()) or {}
+    outputs = asyncio.run(agent.async_model_forward(inputs, extras, None))
+    assert len(forwards) == max(1, budget)
+    assert agent.proposer.get_outputs_calls == budget
+    torch.testing.assert_close(outputs.output_draft_token_ids, torch.arange(budget).expand(2, budget))
+
+
+def test_zero_verification_uses_target_sampling_and_logprobs():
+    agent = object.__new__(SpecModelAgent)
+    agent.guided_helper = GuidedSpecHelper()
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    inputs, extras = _make_non_last_chunk_inputs()
+    inputs.is_chunk = False
+    extras.output_draft_token_ids = torch.empty((2, 0), dtype=torch.long)
+    extras.target_logits = torch.tensor([[1., 4., 2.], [3., 1., 2.]])
+    sampling = SamplingInputs(batch_size=2, max_top_k=1, max_num_logprobs=1, logits_processors=[[], []])
+    out = asyncio.run(agent.async_sampling_logits(inputs, extras, sampling))
+    assert out.output_token_ids.tolist() == [[1], [0]]
+    assert out.num_rejected_tokens.tolist() == [0, 0]
+    assert out.last_token_indices.tolist() == [0, 1]
+    assert out.logprobs.indices[:, 0].tolist() == [1, 0]

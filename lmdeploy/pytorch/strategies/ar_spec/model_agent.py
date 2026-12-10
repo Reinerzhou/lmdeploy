@@ -57,10 +57,14 @@ class ARSpecExtraInputs(ExtraInputs):
 
     def merge(self, other: 'ARSpecExtraInputs'):
         """Merge extra inputs."""
-        self.output_draft_token_ids = torch.cat([self.output_draft_token_ids, other.output_draft_token_ids], dim=0)
-        self.num_rejected_tokens = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
-        return ARSpecExtraInputs(output_draft_token_ids=self.output_draft_token_ids,
-                                 num_rejected_tokens=self.num_rejected_tokens)
+        # Requests can arrive with different proposal widths. The next
+        # uniform verification may consume only candidates common to all rows.
+        left, right = self.output_draft_token_ids, other.output_draft_token_ids
+        width = min(left.size(1), right.size(1))
+        draft_ids = torch.cat([left[:, :width], right[:, :width]], dim=0)
+        rejected = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
+        return ARSpecExtraInputs(output_draft_token_ids=draft_ids,
+                                 num_rejected_tokens=rejected)
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""
@@ -193,8 +197,12 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
 
     def make_extra_outputs(self, extra_inputs: ARSpecExtraInputs) -> ARSpecExtraOutputs:
         """Create extra outputs."""
-        output = ARSpecExtraOutputs(draft_token_ids=extra_inputs.output_draft_token_ids)
-        return output
+        # The host scheduler reserves Kmax slots for every row. Carry the
+        # actual candidates separately in extra_inputs on the worker.
+        ids = extra_inputs.output_draft_token_ids
+        if ids is not None and ids.size(1) < self.num_spec_tokens:
+            ids = torch.nn.functional.pad(ids, (0, self.num_spec_tokens - ids.size(1)), value=-1)
+        return ARSpecExtraOutputs(draft_token_ids=ids)
 
     def post_sampling(self, inputs: 'ModelInputs', logits: torch.Tensor, next_token_ids: torch.LongTensor,
                       extra_inputs: ARSpecExtraInputs):
@@ -206,7 +214,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         with torch.inference_mode():
             batch_size = inputs.seq_length.size(0)
             next_token_ids = inputs.input_ids.new_zeros(batch_size)
-            output_len = self.num_spec_tokens + 1 if inputs.is_decoding else 1
+            output_len = inputs.max_q_seqlen if inputs.is_decoding else 1
             extra_inputs.next_token_ids = next_token_ids
             extra_inputs.last_token_indices = inputs.seq_length.new_zeros(batch_size)
             extra_inputs.output_draft_token_ids = inputs.input_ids.new_zeros((batch_size, self.num_spec_tokens))

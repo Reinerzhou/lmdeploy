@@ -183,7 +183,12 @@ class ARSpecStepInputs(StepInputs):
         batch_size = step_seqlens.size(0)
         input_ids = next_token_ids.new_empty((batch_size, num_spec_tokens + 1))
         input_ids[:, 0] = next_token_ids
-        input_ids[:, 1:] = extra_inputs.output_draft_token_ids
+        # The retained input window mirrors the scheduler reservation.
+        # Verification slices it to the width carried by extra_inputs.
+        drafts = extra_inputs.output_draft_token_ids
+        input_ids[:, 1:1 + drafts.size(1)] = drafts
+        if drafts.size(1) < num_spec_tokens:
+            input_ids[:, 1 + drafts.size(1):] = -1
         input_ids = input_ids.flatten()[None, :]
         self.model_inputs = model_inputs.step(input_ids, step_seqlens, ssm_state_cursor=self.ssm_state_cursor,
                                                next_query_len=num_spec_tokens + 1)

@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Batch-level target verification; draft and state capacity remain fixed."""
+"""Batch-level proposal and verification budgets for speculative decoding."""
 from dataclasses import dataclass, replace
 
 import torch
@@ -9,26 +9,32 @@ import torch
 class BatchVerificationPolicy:
     """Select K using inclusive, strictly increasing batch upper bounds.
 
-    The final bucket also covers larger batches. K=0 and per-request widths
-    are deliberately unsupported in this first implementation.
+    The final bucket also covers larger batches. Zero selects a target-only token.
     """
 
     capacity: int
     buckets: list[tuple[int, int]]
 
     def __post_init__(self):
-        if not self.buckets:
-            raise ValueError('verification_batch_sizes must contain at least one [batch_upper_bound, K] pair.')
+        if type(self.capacity) is not int or self.capacity < 1:
+            raise ValueError('num_speculative_tokens must be a positive integer.')
+        if not isinstance(self.buckets, (list, tuple)) or not self.buckets:
+            raise ValueError('The batch schedule must contain at least one [batch_upper_bound, K] pair.')
         previous = 0
         for entry in self.buckets:
             if not isinstance(entry, (tuple, list)) or len(entry) != 2:
                 raise ValueError('Each verification bucket must be [batch_upper_bound, K].')
             bound, length = entry
             if (type(bound) is not int or bound <= previous or type(length) is not int
-                    or not 1 <= length <= self.capacity):
-                raise ValueError('Verification bounds must increase and K must be in [1, num_speculative_tokens].')
+                    or not 0 <= length <= self.capacity):
+                raise ValueError('Verification bounds must increase and K must be in [0, num_speculative_tokens].')
             previous = bound
         object.__setattr__(self, 'buckets', tuple(tuple(entry) for entry in self.buckets))
+
+    @classmethod
+    def from_config(cls, config, field):
+        buckets = getattr(config, field, None)
+        return None if buckets is None else cls(config.num_speculative_tokens, buckets)
 
     def select(self, batch_size: int) -> int:
         if batch_size <= 0:
@@ -43,6 +49,14 @@ class BatchVerificationPolicy:
         return tuple(sorted({length + 1 for _, length in self.buckets}, reverse=True))
 
 
+def verification_query_lengths(verify_policy, draft_policy, default_width):
+    # The previous batch supplies the available draft length. The current
+    # batch supplies the verification limit. Their minimum can come from either.
+    widths = {width for policy in (verify_policy, draft_policy) if policy is not None
+              for width in policy.query_lengths}
+    return tuple(sorted(widths, reverse=True)) or (default_width,)
+
+
 def select_verification_inputs(inputs, extra_inputs, length: int):
     """Create an execution view without modifying retained full-width drafts.
 
@@ -51,9 +65,10 @@ def select_verification_inputs(inputs, extra_inputs, length: int):
     """
     if not inputs.is_decoding:
         return inputs, extra_inputs
+    length = min(length, extra_inputs.output_draft_token_ids.size(1))
     width = length + 1
     old_width = inputs.max_q_seqlen
-    if not 2 <= width <= old_width:
+    if not 1 <= width <= old_width:
         raise ValueError('Verification width must fit the retained candidate window.')
     if width == old_width:
         return inputs, extra_inputs

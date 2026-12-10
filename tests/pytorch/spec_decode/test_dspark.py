@@ -1034,3 +1034,63 @@ def test_dspark_training_window_contract(arch, anchor, causal, expected):
     cfg = prepare_dspark_hf_config(_raw_config(sample_from_anchor=anchor, sliding_window_non_causal=not causal,
                                               speculators_config={'verifier': {'architectures': [arch]}}))
     assert cfg.dflash_config.get('block_anchor_window', False) == expected
+
+
+@pytest.mark.parametrize('sample_anchor', [True, False])
+@pytest.mark.parametrize('budget', [0, 1, 2, 3])
+def test_dspark_dynamic_query_and_markov_steps(monkeypatch, sample_anchor, budget):
+    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalContext
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+    from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+    config = SimpleNamespace(num_speculative_tokens=3, mask_token_id=7, target_layer_ids=(1,),
+                             draft_batch_sizes=[(1, 3), (2, budget)], model_config=None,
+                             dspark=SimpleNamespace(draft_query_len=3 + int(not sample_anchor),
+                                                    sample_from_anchor=sample_anchor))
+    proposer = DSpark(config, device='cpu')
+    inputs = make_dummy_inputs(2, 1, True, device='cpu')
+    inputs.is_dummy = False
+    extra = ARSpecExtraInputs(next_token_ids=torch.tensor([1, 3]), target_hidden_states=torch.zeros(1, 2, 4))
+    context_rows = []
+    monkeypatch.setattr(proposer, '_materialize_context', lambda _, hidden, cache: context_rows.append(hidden.size(0)))
+    query_widths, head_steps = [], []
+
+    def head_step(prev, hidden, state):
+        head_steps.append(prev.tolist())
+        return torch.nn.functional.one_hot((prev + 1) % 8, 8), state
+
+    model = SimpleNamespace(dspark_num_speculative_tokens=3, dspark_sample_from_anchor=sample_anchor,
+                            compute_base_logits=lambda h: torch.zeros(*h.shape[:2], 8),
+                            init_sequential_state=lambda *args: None, sequential_head_step=head_step,
+                            map_draft_to_target=lambda x: x)
+
+    def forward(query, cache_engine):
+        query_widths.append(query.max_q_seqlen)
+        hidden = torch.zeros(1, query.input_ids.numel(), 4)
+        ids = compute_dspark_proposal_ids(model, hidden, query.input_ids, query_len=query.max_q_seqlen)
+        return {'draft_token_ids': ids}
+
+    monkeypatch.setattr(proposer, '_forward', forward)
+    out = asyncio.run(proposer.propose(inputs, extra, None, proposal_ctx=ProposalContext(object(), budget)))
+    assert context_rows == [2]
+    assert query_widths == ([budget + int(not sample_anchor)] if budget else [])
+    assert len(head_steps) == budget
+    assert out.output_draft_token_ids.tolist() == [list(range(2, 2 + budget)), list(range(4, 4 + budget))]
+
+    plan = proposer.get_warmup_plan(4, SimpleNamespace(hidden_size=4), [1, 2, 4],
+                                    SimpleNamespace(block_size=8, max_prefill_token_num=32))
+    assert {(c.batch_size, c.max_q_seqlen) for c in plan.cases if c.is_decoding} == {
+        (b, k + int(not sample_anchor)) for b in (1, 2, 4) for k in {3, budget} if k}
+
+
+@pytest.mark.parametrize('sample_anchor', [True, False])
+def test_dynamic_graph_outputs_slice_live_requests_by_captured_width(sample_anchor):
+    model = Qwen3DSparkModel.__new__(Qwen3DSparkModel)
+    model.dspark_sample_from_anchor = sample_anchor
+    model.dspark_draft_query_len = 4 + int(not sample_anchor)
+    for length in (4, 1, 3):
+        query_len = length + int(not sample_anchor)
+        ids = torch.arange(4 * length).reshape(4, length)
+        buffers = dict(hidden_states=torch.zeros(1, 4 * query_len, 2), draft_token_ids=ids)
+        outputs = model.get_outputs_cudagraph(buffers, input_ids=torch.zeros(1, 2 * query_len))
+        torch.testing.assert_close(outputs['draft_token_ids'], ids[:2])

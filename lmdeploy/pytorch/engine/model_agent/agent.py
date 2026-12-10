@@ -39,6 +39,11 @@ from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ct
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+from lmdeploy.pytorch.spec_decode.verification import (
+    BatchVerificationPolicy,
+    select_verification_inputs,
+    verification_query_lengths,
+)
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
@@ -484,11 +489,9 @@ class BaseModelAgent:
         self.inputs_strategy = self.strategy_factory.build_model_inputs_strategy()
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
-        self.verification_policy = None
-        if specdecode_config is not None and specdecode_config.verification_batch_sizes is not None:
-            from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
-            self.verification_policy = BatchVerificationPolicy(specdecode_config.num_speculative_tokens,
-                                                                 specdecode_config.verification_batch_sizes)
+        self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
+        self.verification_policy = (BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
+                                    or self.draft_policy)
 
         # spec decoding
         self.spec_agent = build_spec_agent(specdecode_config,
@@ -656,11 +659,10 @@ class BaseModelAgent:
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
                 verification_policy = getattr(self, 'verification_policy', None)
-                widths = (verification_policy.query_lengths if verification_policy is not None
-                          else (inputs.max_q_seqlen,))
+                widths = verification_query_lengths(verification_policy, getattr(self, 'draft_policy', None),
+                                                    inputs.max_q_seqlen)
                 for width in widths:
                     if width != inputs.max_q_seqlen:
-                        from lmdeploy.pytorch.spec_decode.verification import select_verification_inputs
                         extra = self.inputs_strategy.make_dummy_extra_inputs(inputs)
                         warmup_inputs, _ = select_verification_inputs(inputs, extra, width - 1)
                     else:
@@ -1218,11 +1220,10 @@ class BaseModelAgent:
 
         verification_policy = getattr(self, 'verification_policy', None)
         if inputs.is_decoding and verification_policy is not None:
-            from lmdeploy.pytorch.spec_decode.verification import select_verification_inputs
             length = verification_policy.select(inputs.seq_length.numel())
             inputs, extra_inputs = select_verification_inputs(inputs, extra_inputs, length)
-            logger.debug('DSpark verification: batch=%d draft_K=%d verify_K=%d.',
-                         inputs.seq_length.numel(), verification_policy.capacity, length)
+            logger.debug('Speculative verification: batch=%d verify_K=%d.',
+                         inputs.seq_length.numel(), inputs.max_q_seqlen - 1)
 
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:

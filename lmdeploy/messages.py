@@ -979,9 +979,11 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
-        verification_batch_sizes: Optional DSpark verification buckets as
+        verification_batch_sizes: Optional MTP or DSpark verification buckets as
             (inclusive batch upper bound, K) pairs. The final K also covers
-            larger batches. Draft generation retains num_speculative_tokens.
+            larger batches.
+        draft_batch_sizes: Optional proposal budgets using the same bucket format.
+            Also selects the verification budget unless verification_batch_sizes is set.
         dflash_block_size: DFlash query/verify window length. When set, this
             DFlash-specific value overrides ``num_speculative_tokens`` using
             ``num_speculative_tokens = dflash_block_size - 1``.
@@ -991,8 +993,9 @@ class SpeculativeConfig:
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
     # Inclusive batch upper bounds paired with verification K. Beyond the
-    # last bound, keep its K. Draft generation always retains the configured K.
+    # last bound, keep its K.
     verification_batch_sizes: list[tuple[int, int]] | None = None
+    draft_batch_sizes: list[tuple[int, int]] | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -1004,8 +1007,9 @@ class SpeculativeConfig:
             # DFlash's complete query contains the current/next target token in
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
-        if self.verification_batch_sizes is not None:
-            if self.method != 'dspark':
-                raise ValueError('Batch-dependent verification currently requires method="dspark".')
+        if self.verification_batch_sizes is not None or self.draft_batch_sizes is not None:
+            if self.method not in ('dspark', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
+                raise ValueError('Batch-dependent speculation requires dspark or an MTP method.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
-            BatchVerificationPolicy(self.num_speculative_tokens, self.verification_batch_sizes)
+            for field in ('verification_batch_sizes', 'draft_batch_sizes'):
+                BatchVerificationPolicy.from_config(self, field)

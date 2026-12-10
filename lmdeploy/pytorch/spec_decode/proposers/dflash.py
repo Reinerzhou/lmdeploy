@@ -93,7 +93,8 @@ class DFlash(BaseSpecProposer):
         if not inputs.is_decoding:
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
-                                                query_start_positions=query_start_positions)
+                                                query_start_positions=query_start_positions,
+                                                query_len=inputs.max_q_seqlen)
         return prepare_query(self, query_inputs, cache_engine)
 
     def _draft_model(self):
@@ -157,10 +158,11 @@ class DFlash(BaseSpecProposer):
                             context_lengths: torch.Tensor,
                             next_token_ids: torch.Tensor,
                             *,
-                            query_start_positions: torch.Tensor | None = None):
+                            query_start_positions: torch.Tensor | None = None,
+                            query_len: int | None = None):
         """Build one DFlash query block per request: [next, mask, ...]."""
         batch_size = model_inputs.seq_length.numel()
-        query_len = self.num_speculative_tokens + 1
+        query_len = self.num_speculative_tokens + 1 if query_len is None else query_len
         query_ids = model_inputs.input_ids.new_full((batch_size, query_len), int(self.specdecode_config.mask_token_id))
         query_ids[:, 0] = next_token_ids
         query_history = model_inputs.history_lengths + context_lengths
@@ -308,10 +310,14 @@ class DFlash(BaseSpecProposer):
         plan = model_inputs.dp_meta.block_plan if model_inputs.dp_meta is not None else None
         skip_query = (not plan.run_query if plan is not None else
                       model_inputs.is_chunk and not model_inputs.is_last_chunk)
-        if skip_query:
+        budget = getattr(proposal_ctx, 'num_draft_tokens', None)
+        if skip_query or budget == 0:
             self.materialize_context(model_inputs, extra_inputs, proposal_ctx.cache_engine)
-            output_draft_ids = model_inputs.input_ids.new_zeros(model_inputs.seq_length.size(0),
-                                                                self.num_speculative_tokens)
+            length = self.num_speculative_tokens if budget is None else budget
+            output_draft_ids = model_inputs.input_ids.new_zeros((model_inputs.seq_length.numel(), length))
+        elif budget is not None:
+            output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine,
+                                                        num_draft_tokens=budget)
         else:
             output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine)
 

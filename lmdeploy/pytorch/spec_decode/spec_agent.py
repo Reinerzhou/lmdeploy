@@ -32,6 +32,7 @@ from .proposers.base import (
     build_specdecode_proposer,
 )
 from .reject_sampler import RejectionSampler
+from .verification import BatchVerificationPolicy, verification_query_lengths
 
 if TYPE_CHECKING:
     pass
@@ -111,6 +112,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                          device,
                          )
 
+        self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
+        self.verify_policy = BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
         self.guided_helper = GuidedSpecHelper(guided_decoding_manager)
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
@@ -345,7 +348,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         guided_processors = guided_helper.get_processors(
             sampling_inputs.session_ctx, sampling_inputs.response_formats)
 
-        if model_inputs.is_decoding:
+        if model_inputs.is_decoding and num_expand_sampling > 1:
             if guided_processors:
                 # Position-serial grammar mask via forked matchers;
                 # original matchers are NOT modified.
@@ -381,10 +384,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                 num_expand_sampling - 1,
             )
         else:
-            # Prefill path — handle guided decoding manually (same pattern as
-            # the decode path) to keep accept_token in asyncio.to_thread and
-            # avoid the double-accept bug that occurs when
-            # FusedLogitsProcessor.sampling() also calls accept_token.
+            # Prefill and anchor-only decode both sample one target token per row.
+            # Commit it once on the original guided matcher.
             logits_processor = FusedLogitsProcessor(
                 expanded_sampling_inputs,
                 logprobs_mode=self.misc_config.logprobs_mode,
@@ -503,11 +504,16 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs = self.proposer.model.update_inputs(inputs)
             return inputs
 
+        policy = getattr(self, 'draft_policy', None)
+        batch_size = inputs.seq_length.numel()
+        draft_length = self.num_spec_tokens if policy is None else policy.select(batch_size)
+        # The shifted target block must still populate MTP KV at K=0, so
+        # drafting can resume after a later batch-size change.
         outputs = self._forward_impl(inputs)
-        if inputs.dp_meta is None and inputs.is_chunk and not inputs.is_last_chunk:
+        if draft_length == 0 or (inputs.dp_meta is None and inputs.is_chunk and not inputs.is_last_chunk):
             # DP=1 non-last chunks do not consume draft tokens, so skip the
             # remaining speculative forwards.
-            output_draft_ids = inputs.input_ids.new_zeros(inputs.seq_length.size(0), self.num_spec_tokens)
+            output_draft_ids = inputs.input_ids.new_zeros(batch_size, draft_length)
         else:
             # Fork guided processors for draft model.
             draft_guided_processors = None
@@ -519,7 +525,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                                            for idx, proc in orig_processors.items()
                                            if not self.guided_helper.manager.is_terminated(proc)}
 
-            loop_count = self.num_spec_tokens - 1
+            loop_count = draft_length - 1
             draft_token_ids, model_metas, target_hidden_states = await self.proposer.get_outputs(
                 outputs, inputs, extra_inputs,
                 guided_processors=draft_guided_processors)
@@ -574,8 +580,10 @@ class SpecModelAgent(BaseSpecModelAgent):
             return await self._async_autoregressive_model_forward(draft_model_inputs, draft_extra_inputs,
                                                                   sampling_inputs)
         if proposal_method == ProposalMethod.DIFFUSION:
+            policy = getattr(self, 'draft_policy', None)
             proposal_ctx = ProposalContext(
                 cache_engine=self.cache_engine,
+                num_draft_tokens=policy.select(model_inputs.seq_length.numel()) if policy is not None else None,
             )
             with self.draft_context():
                 return await self.proposer.propose(model_inputs,
@@ -658,14 +666,15 @@ class SpecModelAgent(BaseSpecModelAgent):
 
             # warmup decode
             for batch_size in capture_batch_sizes:
-                # decode with num_spec_tokens + 1 per seq
-                inputs = _make_dummy(batch_size,
-                                     is_decoding=True,
-                                     max_q_seqlen=self.num_spec_tokens + 1,
-                                     target_hidden_size=target_hidden_size)
-                self._build_warmup_dp_meta(inputs)
-                self._forward_impl(inputs)
-                torch.cuda.synchronize()
+                # First MTP pass consumes the verified target block.
+                widths = verification_query_lengths(getattr(self, 'verify_policy', None),
+                                                    getattr(self, 'draft_policy', None), self.num_spec_tokens + 1)
+                for width in widths:
+                    inputs = _make_dummy(batch_size, is_decoding=True, max_q_seqlen=width,
+                                         target_hidden_size=target_hidden_size)
+                    self._build_warmup_dp_meta(inputs)
+                    self._forward_impl(inputs)
+                    torch.cuda.synchronize()
                 # decode 1 tokens per sequence
                 inputs = _make_dummy(batch_size,
                                      is_decoding=True,

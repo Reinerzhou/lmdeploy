@@ -97,7 +97,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
         if not attn_metadata.is_decoding:
             return hidden_states
         draft_token_ids = compute_dspark_proposal_ids(
-            self, hidden_states, input_ids)
+            self, hidden_states, input_ids, query_len=input_ids.numel() // attn_metadata.q_seqlens.numel())
         return dict(hidden_states=hidden_states,
                     draft_token_ids=draft_token_ids)
 
@@ -108,7 +108,8 @@ class Qwen3DSparkModel(DFlashDraftModel):
             output_buffers, input_ids, **kwargs)
         draft_token_ids = output_buffers.get('draft_token_ids')
         if draft_token_ids is not None:
-            batch_size = input_ids.numel() // self.dspark_draft_query_len
+            query_len = draft_token_ids.size(1) + int(not self.dspark_sample_from_anchor)
+            batch_size = input_ids.numel() // query_len
             outputs['draft_token_ids'] = draft_token_ids[:batch_size]
         return outputs
 

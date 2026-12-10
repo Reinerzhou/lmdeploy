@@ -968,6 +968,7 @@ class SpecDecodeConfig:
     mask_token_id: int | None = None
     dspark: DSparkConfig | None = None
     verification_batch_sizes: list[tuple[int, int]] | None = None
+    draft_batch_sizes: list[tuple[int, int]] | None = None
 
     @classmethod
     def from_config(

@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Fixed-window DSpark block proposer."""
+"""DSpark block proposer."""
 
 from dataclasses import replace
 
@@ -12,6 +12,7 @@ from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..block_parallel import prepare_query
+from ..verification import BatchVerificationPolicy
 from .base import (
     SPEC_PROPOSERS,
     BaseSpecProposer,
@@ -79,11 +80,15 @@ class DSpark(DFlash):
                                     is_decoding=False,
                                     max_q_seqlen=prefill_q_len,
                                     target_hidden_size=target_hidden_size)]
+        policy = BatchVerificationPolicy.from_config(self.specdecode_config, 'draft_batch_sizes')
+        widths = (self.draft_query_len,) if policy is None else tuple(
+            width - int(self.specdecode_config.dspark.sample_from_anchor) for width in policy.query_lengths
+            if width > 1)
         cases.extend(ProposalWarmupCase(batch_size,
                                         is_decoding=True,
-                                        max_q_seqlen=self.draft_query_len,
+                                        max_q_seqlen=width,
                                         target_hidden_size=target_hidden_size)
-                     for batch_size in capture_batch_sizes)
+                     for batch_size in capture_batch_sizes for width in widths)
         return ProposalWarmupPlan(tuple(cases))
 
     def _build_query_inputs(self,
@@ -91,9 +96,10 @@ class DSpark(DFlash):
                             context_lengths: torch.Tensor,
                             next_token_ids: torch.Tensor,
                             *,
-                            query_start_positions: torch.Tensor | None = None):
+                            query_start_positions: torch.Tensor | None = None,
+                            query_len: int | None = None):
         batch_size = model_inputs.seq_length.numel()
-        query_len = self.draft_query_len
+        query_len = self.draft_query_len if query_len is None else query_len
         query_ids = model_inputs.input_ids.new_full(
             (batch_size, query_len), int(self.specdecode_config.mask_token_id))
         query_ids[:, 0] = next_token_ids
@@ -118,7 +124,9 @@ class DSpark(DFlash):
     async def propose_block(self,
                             model_inputs: ModelInputs,
                             extra_inputs: ARSpecExtraInputs,
-                            cache_engine: CacheEngine):
+                            cache_engine: CacheEngine,
+                            *,
+                            num_draft_tokens: int | None = None):
         """Materialize context and return owned proposal IDs with DP padding
         removed."""
         if cache_engine is None:
@@ -128,9 +136,11 @@ class DSpark(DFlash):
 
         context_inputs, target_hidden, context_lengths, query_starts = \
             self._prepare_context_materialization(model_inputs, extra_inputs)
+        length = self.num_speculative_tokens if num_draft_tokens is None else num_draft_tokens
+        query_len = self.draft_query_len - (self.num_speculative_tokens - length)
         query_inputs = self._build_query_inputs(
             model_inputs, context_lengths, extra_inputs.next_token_ids,
-            query_start_positions=query_starts)
+            query_start_positions=query_starts, query_len=query_len)
         self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
         query_inputs = prepare_query(self, query_inputs, cache_engine)
@@ -141,7 +151,7 @@ class DSpark(DFlash):
             raise RuntimeError(
                 'DSpark draft model must return graph-capturable '
                 'draft_token_ids during decode.')
-        expected_shape = (batch_size, self.num_speculative_tokens)
+        expected_shape = (batch_size, length)
         if tuple(sampled.shape) != expected_shape:
             raise RuntimeError(
                 'DSpark draft_token_ids shape mismatch: '

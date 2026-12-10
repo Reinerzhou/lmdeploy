@@ -140,15 +140,16 @@ def build_dspark_head(config, dtype=None, device=None):
 @record_function('dspark_proposal_epilogue')
 def compute_dspark_proposal_ids(model: nn.Module,
                                 hidden_states: torch.Tensor,
-                                input_ids: torch.Tensor) -> torch.Tensor:
+                                input_ids: torch.Tensor,
+                                query_len: int | None = None) -> torch.Tensor:
     """Run the fixed sequential DSpark proposal inside model forward.
 
     Keeping this tensor-only, fixed-width loop behind the model boundary makes base logits, every Markov step, greedy
     sampling, vocabulary mapping, and the proposal output part of CUDA Graph capture/replay.
     """
-    query_len = model.dspark_draft_query_len
-    num_spec_tokens = model.dspark_num_speculative_tokens
-    if hidden_states.size(0) == 1:
+    query_len = model.dspark_draft_query_len if query_len is None else query_len
+    num_spec_tokens = query_len - int(not model.dspark_sample_from_anchor)
+    if hidden_states.ndim == 3 and hidden_states.size(0) == 1:
         hidden_states = hidden_states[0]
     batch_size = input_ids.numel() // query_len
     hidden_states = hidden_states.reshape(
@@ -157,10 +158,8 @@ def compute_dspark_proposal_ids(model: nn.Module,
         sample_hidden = hidden_states
     else:
         sample_hidden = hidden_states[:, 1:]
-    if sample_hidden.size(1) != num_spec_tokens:
-        raise RuntimeError(
-            'DSpark sampled hidden-row count does not match the configured '
-            f'width: {sample_hidden.size(1)} vs {num_spec_tokens}.')
+    if not 1 <= num_spec_tokens <= model.dspark_num_speculative_tokens:
+        raise ValueError(f'DSpark runtime proposal length {num_spec_tokens} exceeds the checkpoint window.')
 
     base_logits = model.compute_base_logits(sample_hidden)
     prev = input_ids.reshape(batch_size, query_len)[:, 0]

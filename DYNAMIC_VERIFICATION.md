@@ -1,79 +1,75 @@
-# DSpark 批级动态验证长度
+# MTP 和 DSpark 批级动态投机解码
 
-基于 2026-12-08 的 `InternLM/lmdeploy/main`：`d51a673ca7dc325fd522b795e0673173f1e1a47b`。
+LMDeploy PyTorch Engine 可在每次 forward 前根据该批请求数选择投机长度 K。
+低并发可以多生成候选，高并发可以缩短 draft 和 target 的计算。不同模型、量化方式和
+并行配置的最优 K 需要分别测量。
 
-这是默认关闭的单 GPU 实验实现。当前环境仅有 CPU；CUDA 图回放、模型精度和性能收益需要在 H200 上验收。
+## 配置
 
-新增 `SpeculativeConfig.verification_batch_sizes`，按**本轮实际活跃 batch 数**选择统一的验证 K。
-例如 `[(4, 3), (8, 2), (16, 1)]` 表示 batch≤4 验证 3 个草稿，5～8 验证 2 个，9 及以上验证 1 个。
-边界必须递增，K 必须在 `[1, num_speculative_tokens]` 内。末档覆盖更大的 batch；阈值只是配置示例，尚未经过性能标定。
-
-执行链路：
-
-1. DSpark 仍生成固定 Kmax 个候选，调度预分配、持久输入和 SSM bank 容量保持 Kmax。
-2. 目标 forward 前，裁剪每行输入到 `1 + Kverify`，同步更新位置、长度和 SSM 输出 ID 表；不修改全局 K。
-3. rejection sampling、采样参数展开和 grammar matcher 使用实际验证宽度。没有验证的草稿后缀不计入拒绝数。
-4. 使用 `实际输入长度 − 本轮拒绝数` 推进 KV 历史、随机偏移和 SSM 当前状态；下一轮恢复完整候选窗口。
-5. 复用主线包含 `query_len` 的图 key，启动时预热配置内所有验证长度与已有 batch / state variant 的组合。
-
-首版支持单 GPU CUDA DSpark、批内统一 K、正常文本生成；默认关闭。
-明确拒绝 TP/DP/EP 多卡、prefix cache、ReplaySSM、microbatch、routed-expert 输出和外部 KV 传输。
-这里实现的是批级动态验证，不包含 confidence head、逐请求 AV 或可变长度的草稿生成。
-
-主要代码：
-
-- [verification.py](lmdeploy/pytorch/spec_decode/verification.py)：策略与执行输入裁剪。
-- [agent.py](lmdeploy/pytorch/engine/model_agent/agent.py)：forward 接入、多宽度预热。
-- [spec_agent.py](lmdeploy/pytorch/spec_decode/spec_agent.py)：采样及 grammar 长度。
-- [model_inputs.py](lmdeploy/pytorch/model_inputs.py)、[step_inputs.py](lmdeploy/pytorch/strategies/ar_spec/step_inputs.py)：状态推进与候选窗口恢复。
-
-## 使用方式
-
-Python 配置：
+下例对 1～4 个请求生成并验证最多 3 个候选，对 5～8 个请求使用 2 个，9 个及以上使用 0 个。
+末档的 K 覆盖所有更大的 batch。这里的阈值仅作为语法示例。
 
 ```python
-from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 from lmdeploy.messages import SpeculativeConfig
 
-engine = PytorchEngineConfig(tp=1, dp=1, ep=1, max_batch_size=16,
-                              max_prefill_token_num=2048, language_model_only=True)
-spec = SpeculativeConfig(method='dspark', model='/models/dspark', num_speculative_tokens=3,
-                         verification_batch_sizes=[(4, 3), (8, 2), (16, 1)])
-pipe = pipeline('/models/target', backend_config=engine, speculative_config=spec)
-print(pipe(['请介绍 KV cache。'], gen_config=GenerationConfig(do_sample=False, max_new_tokens=128)))
-pipe.close()
+speculative_config = SpeculativeConfig(
+    method='qwen3_5_mtp',
+    num_speculative_tokens=3,
+    draft_batch_sizes=[(4, 3), (8, 2), (16, 0)],
+)
 ```
 
-服务端参数：
+把该对象传给 `pipeline(..., speculative_config=speculative_config)`。
+内置 MTP 使用 target 自带的 draft 权重；可选方法还有 `deepseek_mtp` 和 `hy3_mtp`。
+DSpark 需要与 target 匹配的外置 checkpoint。例如：
 
 ```bash
-lmdeploy serve api_server /models/target --backend pytorch \
-  --tp 1 --dp 1 --ep 1 --max-batch-size 16 --max-prefill-token-num 2048 \
-  --language-model-only \
+lmdeploy serve api_server /models/target --backend pytorch --language-model-only \
   --speculative-algorithm dspark --speculative-draft-model /models/dspark \
   --speculative-num-draft-tokens 3 \
-  --speculative-verification-batch-sizes '[[4,3],[8,2],[16,1]]'
+  --speculative-draft-batch-sizes '[[4,3],[8,2],[16,0]]'
 ```
 
-移除 `verification_batch_sizes` / 对应 CLI 参数即可恢复固定验证 K。
-建议在安装了该分支及主线 CUDA 依赖的 H200 环境，从 Qwen3.5-35B-A3B 和兼容 DSpark checkpoint 开始。
+| 配置 | draft | target 验证 |
+| --- | --- | --- |
+| 只设 `num_speculative_tokens` | 固定 K | 固定 K |
+| 只加 `verification_batch_sizes` | 固定 K | 查验证表 |
+| 只加 `draft_batch_sizes` | 查生成表 | 查同一张表 |
+| 两张表都加 | 查生成表 | 查验证表 |
 
-## 验证
+两张表均使用递增的正整数 batch 上界，K 为 `0..num_speculative_tokens` 的整数。
+两表并用时，可用 `--speculative-verification-batch-sizes` 单独指定验证预算。
+跨轮可用的候选数构成验证上限。
 
-自检后的独立版本已在 Python 3.12 / PyTorch 2.12.1 CPU 环境通过相关回归：**697 passed、34 skipped**。修改文件通过 Ruff、编译检查和 `git diff --check`。当前环境无 NVIDIA GPU。
+## 跨轮执行
 
-新增测试入口：
+- **MTP** 按预算执行自回归预测。K=0 时仍将已提交的 target 上下文写入 MTP KV，
+  跳过候选采样及后续 draft 调用。并发回落后可以直接恢复预测。
+- **DSpark** 始终物化 target 上下文 KV。K>0 时，anchor 参与预测的 checkpoint 执行
+  K 行查询，独立 anchor 的 checkpoint 执行 K+1 行；两类都执行 K 次 Markov 预测。
+  K=0 跳过整次查询。非因果草稿的候选可随查询块长度改变，target 逐位决定接受与替换。
+- **验证** 每轮取当前验证预算与在手候选数的较小值。若两个批次带着不同长度的草稿合并，
+  首轮只能验证所有行都有的前缀。本轮结束后，两者使用同一批次的新 draft 预算。
+  K=0 仅评估 anchor，使用目标模型原有的 logits 处理与采样路径产生一个 token。
+- **状态和统计** 调度器和紧凑 SSM 状态按最大窗口预留。验证端只读取真实候选，
+  按已提交 token 数推进长度、随机偏移和 SSM 状态。接受率分母统计实际送验的候选。
+  target、MTP 首次前向和 DSpark 查询分别按各自运行宽度预热 CUDA Graph。
+
+## 适用范围与验证
+
+动态配置面向 CUDA 的文本生成。支持单卡和普通 TP 配置，要求 DP=EP=DCP=1，
+并关闭 prefix cache、ReplaySSM、microbatch、routed-expert 输出及外部 KV 传输。
+这里的策略按同一批内统一 K 执行。所用模型仍需满足对应 MTP 或 DSpark 的原有支持条件。
+
+CPU 回归入口如下。覆盖策略、真实张量形状、K=0 恢复、跨批候选、拒绝采样、状态推进、
+两种 anchor 布局，以及两进程 Gloo 的 TP 主从张量广播。Gloo 测试只验证广播协议。
 
 ```bash
-python -m pytest tests/pytorch/spec_decode/test_verification.py -q
+python -m pytest -q tests/pytorch/spec_decode
 ```
 
-测试覆盖 CLI、配置边界、`3→1→2→3` 切换、全接受/全拒绝、历史与随机偏移、SSM 状态 ID、
-候选合并/重排和多宽度预热。既有 rejection sampling 测试新增固定生成 K=3、实际验证 K=1/2/3 的组合。
-CUDA 环境还会运行真实 compact-state kernel 的长度切换用例；无 GPU 时跳过。
+H200 上的模型准确率、NCCL 通信、CUDA Graph 回放和性能仍待实测。标定时应在相同权重、
+提示词、采样配置和并发下对比无投机、固定 K 和动态 K 的输出、接受率、吞吐与 TPOT。
 
-自检修正了共用 prefill→decode 转换中的 KV 总长度统计：应按新 decode 窗口增加长度，不能继续使用
-旧 prefill 窗口。否则 1-token 提示词在 Kmax=3、验证 K=1 时，总长度可能被裁剪到 0（正确值是 3）。
-新增用例通过实际 `merge_prefill` 路径，覆盖短提示词、不同长度的 batch、已有历史和 K=1/2/3。
-
-完整模型 greedy 对齐、持续请求与取消、长上下文、吞吐和延迟尚待 GPU 验证。
+参考 [vLLM 的批级动态投机解码](https://github.com/vllm-project/vllm/blob/main/docs/features/speculative_decoding/dynamic_speculative_decoding.md)
+和 [AR proposer 动态步数](https://github.com/vllm-project/vllm/pull/57053)。

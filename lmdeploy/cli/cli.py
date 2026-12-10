@@ -184,6 +184,7 @@ class CLI:
             'speculative_num_draft_tokens',
             'speculative_dflash_block_size',
             'speculative_verification_batch_sizes',
+            'speculative_draft_batch_sizes',
         ]
         for key in to_remove:
             kwargs.pop(key)
