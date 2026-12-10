@@ -105,7 +105,8 @@ class UniExecutor(ExecutorBase):
         torch.cuda.reset_peak_memory_stats()
 
     def finalize_vmm_capacity(self):
-        """Commit all caches before publishing one shared scheduler capacity."""
+        """Commit all caches before publishing one shared scheduler
+        capacity."""
         from lmdeploy.pytorch.engine.cache_engine.vmm import commit_capacity, fit_capacity
         torch.cuda.synchronize()
         transient_peak = max(0, torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated())

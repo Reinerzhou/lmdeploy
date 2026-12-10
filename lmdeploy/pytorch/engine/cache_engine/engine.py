@@ -201,7 +201,8 @@ class CacheEngine:
         return MappingProxyType(connector_caches)
 
     def _build_swap_pairs(self):
-        """Resolve compatible CPU-to-device cache entries once at build time."""
+        """Resolve compatible CPU-to-device cache entries once at build
+        time."""
         cpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.cpu_allocation.pools]
         gpu_entries = [(pool.tensor, pool.entry_axis) for pool in self.gpu_allocation.pools]
 

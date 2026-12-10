@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """CUDA VMM cache storage with immutable virtual row strides.
 
-Only mapped prefixes may be accessed. PyTorch sees reservation-sized views;
-the scheduler is given the committed logical capacity only after warmup.
-No compute kernels or PyTorch allocator replacement are involved.
+Only mapped prefixes may be accessed. PyTorch sees reservation-sized views; the scheduler is given the committed logical
+capacity only after warmup. No compute kernels or PyTorch allocator replacement are involved.
 """
 import ctypes as ct
 from contextlib import ExitStack
@@ -111,8 +110,8 @@ class _Mapping:
 class VirtualRows:
     """Own a reservation and transactional, page-aligned row mappings.
 
-    The CUDA-array-interface owner retains this object for the complete tensor
-    storage lifetime, including model views retained by CUDA Graphs.
+    The CUDA-array-interface owner retains this object for the complete tensor storage lifetime, including model views
+    retained by CUDA Graphs.
     """
 
     def __init__(self, driver, rows: int, bytes_per_block: int, capacity: int):
@@ -285,7 +284,8 @@ def allocate_vmm(plan, capacity: int, initial_blocks: int) -> VMMCacheAllocation
 
 
 def fit_capacity(allocations, budget: int, maximum: int, minimum: int) -> int:
-    """Largest common target/draft capacity, including per-row page rounding."""
+    """Largest common target/draft capacity, including per-row page
+    rounding."""
     def cost(blocks):
         return sum(allocation.cost(blocks) for allocation in allocations)
 
