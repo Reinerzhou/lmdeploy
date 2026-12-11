@@ -1184,14 +1184,18 @@ def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, 
 
 
 @pytest.mark.parametrize('budget', [0, 1, 2, 3])
-def test_mtp_dynamic_budget_limits_forwards_and_keeps_context(budget):
+@pytest.mark.parametrize('auto_k', [False, True])
+def test_mtp_dynamic_budget_limits_forwards_and_keeps_context(budget, auto_k):
     from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
     inputs, extras = _make_non_last_chunk_inputs()
     inputs.is_chunk = False
     agent = object.__new__(SpecModelAgent)
     agent.proposer = _DummyProposer()
     agent.num_spec_tokens = 3
-    agent.draft_policy = BatchVerificationPolicy(3, [(1, 3), (2, budget)])
+    if auto_k:
+        extras.draft_length = budget
+    else:
+        agent.draft_policy = BatchVerificationPolicy(3, [(1, 3), (2, budget)])
     agent.guided_helper = GuidedSpecHelper()
     forwards = []
     agent._forward_impl = lambda x: forwards.append(x.input_ids.clone()) or {}

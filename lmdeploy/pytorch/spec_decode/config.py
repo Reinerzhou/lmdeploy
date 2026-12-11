@@ -36,15 +36,16 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
-        if speculative_config.verification_batch_sizes is not None or speculative_config.draft_batch_sizes is not None:
+        if (speculative_config.auto_k or speculative_config.verification_batch_sizes is not None
+                or speculative_config.draft_batch_sizes is not None):
             if (engine_config.device_type != 'cuda' or dist_config.dcp != 1
                     or dist_config.dp != 1 or dist_config.ep != 1
-                    or engine_config.enable_microbatch or engine_config.enable_prefix_caching
+                    or engine_config.enable_microbatch
                     or engine_config.enable_return_routed_experts
                     or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
                     or cache_config.role != EngineRole.Hybrid):
                 raise ValueError('Batch verification requires CUDA MTP or DSpark with DP=EP=DCP=1 and without '
-                                 'prefix caching, ReplaySSM, microbatch, routed-expert output, or KV transfer.')
+                                 'ReplaySSM, microbatch, routed-expert output, or KV transfer.')
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
@@ -81,6 +82,7 @@ def build_specdecode_config(target_model,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
         )
+        specdecode_config.auto_k = speculative_config.auto_k
         specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
         specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):

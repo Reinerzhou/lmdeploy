@@ -35,6 +35,8 @@ class ARSpecExtraInputs(ExtraInputs):
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    # Scheduler-selected proposal budget for this forward only.
+    draft_length: int | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '

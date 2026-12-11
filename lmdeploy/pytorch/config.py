@@ -969,6 +969,7 @@ class SpecDecodeConfig:
     dspark: DSparkConfig | None = None
     verification_batch_sizes: list[tuple[int, int]] | None = None
     draft_batch_sizes: list[tuple[int, int]] | None = None
+    auto_k: bool = False
 
     @classmethod
     def from_config(

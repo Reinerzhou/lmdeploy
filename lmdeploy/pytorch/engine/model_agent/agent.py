@@ -114,6 +114,18 @@ class BatchedLogProbs:
         return BatchedLogProbs(vals=vals, indices=torch.from_numpy(self.indices))
 
 
+class _DecodeStepTimer:
+    """Read forward-stream timing after the usual output completion event."""
+
+    def __init__(self):
+        self.start = torch.cuda.Event(enable_timing=True)
+        self.end = torch.cuda.Event(enable_timing=True)
+        self.start.record()
+
+    def to_cpu(self) -> float:
+        return self.start.elapsed_time(self.end)
+
+
 @dataclass
 class BatchedOutputs:
     """One worker step's model result and optional cache progress.
@@ -136,6 +148,7 @@ class BatchedOutputs:
     kv_connector_output: KVConnectorOutput | None = None
     decode_checkpoint_mask: torch.Tensor | None = None
     ssm_state_access_id: int | None = None
+    spec_decode_ms: float | _DecodeStepTimer | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -489,6 +502,7 @@ class BaseModelAgent:
         self.inputs_strategy = self.strategy_factory.build_model_inputs_strategy()
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
+        self.auto_k = getattr(specdecode_config, 'auto_k', False)
         self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
         self.verification_policy = (BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
                                     or self.draft_policy)
@@ -660,7 +674,7 @@ class BaseModelAgent:
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
                 verification_policy = getattr(self, 'verification_policy', None)
                 widths = verification_query_lengths(verification_policy, getattr(self, 'draft_policy', None),
-                                                    inputs.max_q_seqlen)
+                                                    inputs.max_q_seqlen, auto_k=getattr(self, 'auto_k', False))
                 for width in widths:
                     if width != inputs.max_q_seqlen:
                         extra = self.inputs_strategy.make_dummy_extra_inputs(inputs)
@@ -1168,6 +1182,7 @@ class BaseModelAgent:
         extra_inputs: ExtraInputs = None,
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
+        speculative_k: int | None = None,
     ):
         """Asyc forward task."""
 
@@ -1219,9 +1234,15 @@ class BaseModelAgent:
             )
 
         verification_policy = getattr(self, 'verification_policy', None)
+        measure_step = (speculative_k is not None and self.need_output and inputs.is_decoding and not inputs.is_dummy
+                        and extra_inputs.output_draft_token_ids.size(1) == speculative_k)
+        if speculative_k is not None:
+            extra_inputs = extra_inputs.clone(draft_length=speculative_k)
+        limit = speculative_k
         if inputs.is_decoding and verification_policy is not None:
-            length = verification_policy.select(inputs.seq_length.numel())
-            inputs, extra_inputs = select_verification_inputs(inputs, extra_inputs, length)
+            limit = verification_policy.select(inputs.seq_length.numel())
+        if inputs.is_decoding and limit is not None:
+            inputs, extra_inputs = select_verification_inputs(inputs, extra_inputs, limit)
             logger.debug('Speculative verification: batch=%d verify_K=%d.',
                          inputs.seq_length.numel(), inputs.max_q_seqlen - 1)
 
@@ -1271,6 +1292,8 @@ class BaseModelAgent:
             mtp_cache_engine = self.spec_agent.cache_engine
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
+        # Measure steps with matching available, verified and newly drafted K.
+        timer = _DecodeStepTimer() if measure_step else None
         output = await self._async_model_forward(
             inputs,
             return_logits=return_logits or return_ce_loss,
@@ -1371,6 +1394,10 @@ class BaseModelAgent:
                     sampling_inputs,
                     need_broadcast_next,
                 ))
+
+        if timer is not None:
+            timer.end.record()
+            batched_output.spec_decode_ms = timer
 
         if cache_inputs is not None and cache_inputs.decode_save_plan is not None:
             self._save_decode_checkpoints(cache_inputs, inputs, batched_output)

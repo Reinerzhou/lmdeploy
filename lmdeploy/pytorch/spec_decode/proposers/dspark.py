@@ -12,7 +12,7 @@ from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..block_parallel import prepare_query
-from ..verification import BatchVerificationPolicy
+from ..verification import BatchVerificationPolicy, verification_query_lengths
 from .base import (
     SPEC_PROPOSERS,
     BaseSpecProposer,
@@ -81,9 +81,11 @@ class DSpark(DFlash):
                                     max_q_seqlen=prefill_q_len,
                                     target_hidden_size=target_hidden_size)]
         policy = BatchVerificationPolicy.from_config(self.specdecode_config, 'draft_batch_sizes')
-        widths = (self.draft_query_len,) if policy is None else tuple(
-            width - int(self.specdecode_config.dspark.sample_from_anchor) for width in policy.query_lengths
-            if width > 1)
+        capacity = self.num_speculative_tokens
+        verify_widths = verification_query_lengths(None, policy, capacity + 1,
+                                                  auto_k=getattr(self.specdecode_config, 'auto_k', False))
+        # DSpark queries can include a separate anchor, depending on the checkpoint.
+        widths = tuple(self.draft_query_len - (capacity + 1 - w) for w in verify_widths if w > 1)
         cases.extend(ProposalWarmupCase(batch_size,
                                         is_decoding=True,
                                         max_q_seqlen=width,

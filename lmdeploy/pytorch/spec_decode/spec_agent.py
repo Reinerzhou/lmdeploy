@@ -112,6 +112,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                          device,
                          )
 
+        self.auto_k = getattr(specdecode_config, 'auto_k', False)
         self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
         self.verify_policy = BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
         self.guided_helper = GuidedSpecHelper(guided_decoding_manager)
@@ -504,9 +505,8 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs = self.proposer.model.update_inputs(inputs)
             return inputs
 
-        policy = getattr(self, 'draft_policy', None)
         batch_size = inputs.seq_length.numel()
-        draft_length = self.num_spec_tokens if policy is None else policy.select(batch_size)
+        draft_length = self.num_spec_tokens if extra_inputs.draft_length is None else extra_inputs.draft_length
         # The shifted target block must still populate MTP KV at K=0, so
         # drafting can resume after a later batch-size change.
         outputs = self._forward_impl(inputs)
@@ -574,16 +574,18 @@ class SpecModelAgent(BaseSpecModelAgent):
         sampling_inputs: SamplingInputs,
     ):
         """Draft model forward."""
+        policy = getattr(self, 'draft_policy', None)
+        if policy is not None:
+            extra_inputs = extra_inputs.clone(draft_length=policy.select(model_inputs.seq_length.numel()))
         proposal_method = getattr(self.proposer, 'proposal_method', ProposalMethod.AUTOREGRESSIVE)
         if proposal_method == ProposalMethod.AUTOREGRESSIVE:
             draft_model_inputs, draft_extra_inputs = self._prepare_inputs_from_main(model_inputs, extra_inputs)
             return await self._async_autoregressive_model_forward(draft_model_inputs, draft_extra_inputs,
                                                                   sampling_inputs)
         if proposal_method == ProposalMethod.DIFFUSION:
-            policy = getattr(self, 'draft_policy', None)
             proposal_ctx = ProposalContext(
                 cache_engine=self.cache_engine,
-                num_draft_tokens=policy.select(model_inputs.seq_length.numel()) if policy is not None else None,
+                num_draft_tokens=extra_inputs.draft_length,
             )
             with self.draft_context():
                 return await self.proposer.propose(model_inputs,
@@ -668,7 +670,8 @@ class SpecModelAgent(BaseSpecModelAgent):
             for batch_size in capture_batch_sizes:
                 # First MTP pass consumes the verified target block.
                 widths = verification_query_lengths(getattr(self, 'verify_policy', None),
-                                                    getattr(self, 'draft_policy', None), self.num_spec_tokens + 1)
+                                                    getattr(self, 'draft_policy', None), self.num_spec_tokens + 1,
+                                                    auto_k=getattr(self, 'auto_k', False))
                 for width in widths:
                     inputs = _make_dummy(batch_size, is_decoding=True, max_q_seqlen=width,
                                          target_hidden_size=target_hidden_size)

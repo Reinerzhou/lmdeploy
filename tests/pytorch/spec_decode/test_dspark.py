@@ -1038,13 +1038,18 @@ def test_dspark_training_window_contract(arch, anchor, causal, expected):
 
 @pytest.mark.parametrize('sample_anchor', [True, False])
 @pytest.mark.parametrize('budget', [0, 1, 2, 3])
-def test_dspark_dynamic_query_and_markov_steps(monkeypatch, sample_anchor, budget):
-    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalContext
+@pytest.mark.parametrize('auto_k', [False, True])
+def test_dspark_dynamic_query_and_markov_steps(monkeypatch, sample_anchor, budget, auto_k):
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+    from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
     from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
     config = SimpleNamespace(num_speculative_tokens=3, mask_token_id=7, target_layer_ids=(1,),
-                             draft_batch_sizes=[(1, 3), (2, budget)], model_config=None,
+                             auto_k=auto_k, draft_batch_sizes=None if auto_k else [(1, 3), (2, budget)],
+                             model_config=None,
                              dspark=SimpleNamespace(draft_query_len=3 + int(not sample_anchor),
                                                     sample_from_anchor=sample_anchor))
     proposer = DSpark(config, device='cpu')
@@ -1071,7 +1076,11 @@ def test_dspark_dynamic_query_and_markov_steps(monkeypatch, sample_anchor, budge
         return {'draft_token_ids': ids}
 
     monkeypatch.setattr(proposer, '_forward', forward)
-    out = asyncio.run(proposer.propose(inputs, extra, None, proposal_ctx=ProposalContext(object(), budget)))
+    agent = object.__new__(SpecModelAgent)
+    agent.proposer, agent.cache_engine, agent.draft_context = proposer, object(), nullcontext
+    agent.draft_policy = BatchVerificationPolicy.from_config(config, 'draft_batch_sizes')
+    extra.draft_length = budget if auto_k else None
+    out = asyncio.run(agent.async_model_forward(inputs, extra, None))
     assert context_rows == [2]
     assert query_widths == ([budget + int(not sample_anchor)] if budget else [])
     assert len(head_steps) == budget
@@ -1080,7 +1089,7 @@ def test_dspark_dynamic_query_and_markov_steps(monkeypatch, sample_anchor, budge
     plan = proposer.get_warmup_plan(4, SimpleNamespace(hidden_size=4), [1, 2, 4],
                                     SimpleNamespace(block_size=8, max_prefill_token_num=32))
     assert {(c.batch_size, c.max_q_seqlen) for c in plan.cases if c.is_decoding} == {
-        (b, k + int(not sample_anchor)) for b in (1, 2, 4) for k in {3, budget} if k}
+        (b, k + int(not sample_anchor)) for b in (1, 2, 4) for k in ({1, 2, 3} if auto_k else {3, budget}) if k}
 
 
 @pytest.mark.parametrize('sample_anchor', [True, False])

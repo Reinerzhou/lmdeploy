@@ -51,7 +51,7 @@ def test_cli_config_round_trip():
         get_speculative_config(parser.parse_args(['--speculative-verification-batch-sizes', '[[4,1]]']))
 
 
-@pytest.mark.parametrize('setting', ['enable_prefix_caching', 'enable_microbatch', 'enable_replayssm'])
+@pytest.mark.parametrize('setting', ['enable_microbatch', 'enable_replayssm'])
 def test_dynamic_validation_precedes_model_download(setting):
     from lmdeploy.messages import PytorchEngineConfig
     from lmdeploy.pytorch.config import CacheConfig, DistConfig

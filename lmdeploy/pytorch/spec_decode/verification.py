@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Batch-level proposal and verification budgets for speculative decoding."""
 from dataclasses import dataclass, replace
+from math import isfinite
 
 import torch
 
@@ -49,7 +50,64 @@ class BatchVerificationPolicy:
         return tuple(sorted({length + 1 for _, length in self.buckets}, reverse=True))
 
 
-def verification_query_lengths(verify_policy, draft_policy, default_width):
+def auto_k_candidates(capacity: int) -> tuple[int, ...]:
+    """Bound graph warmup to logarithmically many widths, including both
+    endpoints."""
+    return (0, *(1 << i for i in range((capacity - 1).bit_length())), capacity)
+
+
+@dataclass
+class _WidthSample:
+    observations: int = 0
+    last_step: int = 0
+    tokens: float = 0.0
+    milliseconds: float = 0.0
+
+
+class AutoSpeculativePolicy:
+    """Compare committed tokens per millisecond at the same active batch
+    size."""
+
+    def __init__(self, capacity: int):
+        self.candidates = auto_k_candidates(capacity)
+        self.samples: dict[int, dict[int, _WidthSample]] = {}
+
+    def select(self, batch_size: int) -> int:
+        if batch_size not in self.samples:
+            self.samples[batch_size] = {k: _WidthSample() for k in self.candidates}
+        widths = self.samples[batch_size]
+        for k, sample in widths.items():
+            if sample.observations < 2:
+                return k
+        # Retry alternatives under changing prompt mix. Keep selecting the probe
+        # until a completed step actually measured its draft AND verification K.
+        step = sum(sample.observations for sample in widths.values())
+        oldest = min(widths, key=lambda k: widths[k].last_step)
+        if step - widths[oldest].last_step >= 32 * len(widths):
+            return oldest
+        return max(widths, key=lambda k: widths[k].tokens / widths[k].milliseconds)
+
+    def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float):
+        """Consume completed CPU outputs; ignore truncated positions after a
+        stop."""
+        if milliseconds <= 0 or not isfinite(milliseconds):
+            return
+        batch_size, width = tokens.shape
+        widths = self.samples[batch_size]
+        sample = widths[width - 1]
+        committed = (tokens >= 0).sum(dim=1)
+        if stop_pos is not None:
+            committed = torch.where(stop_pos >= 0, torch.minimum(committed, stop_pos + 1), committed)
+        weight = 1.0 if sample.observations == 0 else 0.25
+        sample.tokens += weight * (committed.sum().item() - sample.tokens)
+        sample.milliseconds += weight * (milliseconds - sample.milliseconds)
+        sample.observations += 1
+        sample.last_step = sum(item.observations for item in widths.values())
+
+
+def verification_query_lengths(verify_policy, draft_policy, default_width, *, auto_k=False):
+    if auto_k:
+        return tuple(k + 1 for k in reversed(auto_k_candidates(default_width - 1)))
     # The previous batch supplies the available draft length. The current
     # batch supplies the verification limit. Their minimum can come from either.
     widths = {width for policy in (verify_policy, draft_policy) if policy is not None

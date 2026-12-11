@@ -979,6 +979,7 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
+        auto_k: Learn a shared MTP or DSpark proposal and verification budget from decode throughput.
         verification_batch_sizes: Optional MTP or DSpark verification buckets as
             (inclusive batch upper bound, K) pairs. The final K also covers
             larger batches.
@@ -996,6 +997,7 @@ class SpeculativeConfig:
     # last bound, keep its K.
     verification_batch_sizes: list[tuple[int, int]] | None = None
     draft_batch_sizes: list[tuple[int, int]] | None = None
+    auto_k: bool = False
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -1007,7 +1009,12 @@ class SpeculativeConfig:
             # DFlash's complete query contains the current/next target token in
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
-        if self.verification_batch_sizes is not None or self.draft_batch_sizes is not None:
+        has_schedule = self.verification_batch_sizes is not None or self.draft_batch_sizes is not None
+        if self.auto_k and has_schedule:
+            raise ValueError('auto_k and manual speculative batch schedules are mutually exclusive.')
+        if self.auto_k and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1):
+            raise ValueError('auto_k requires a positive integer num_speculative_tokens.')
+        if self.auto_k or has_schedule:
             if self.method not in ('dspark', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
                 raise ValueError('Batch-dependent speculation requires dspark or an MTP method.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy

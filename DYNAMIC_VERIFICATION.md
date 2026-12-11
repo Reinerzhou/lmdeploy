@@ -4,7 +4,44 @@ LMDeploy PyTorch Engine 可在每次 forward 前根据该批请求数选择投�
 低并发可以多生成候选，高并发可以缩短 draft 和 target 的计算。不同模型、量化方式和
 并行配置的最优 K 需要分别测量。
 
-## 配置
+## 免填 batch 表的自动模式
+
+`auto_k=True` 同时控制 MTP 或 DSpark 的生成和验证。服务端按当前 forward 的请求数
+分别学习 K，使用已提交的 token 数与 target、采样、draft 在 GPU 流上的耗时估算吞吐。
+以下示例开启 Qwen3.5 MTP 和本地前缀缓存。
+
+```python
+from lmdeploy import PytorchEngineConfig, pipeline
+from lmdeploy.messages import SpeculativeConfig
+
+pipe = pipeline(
+    '/models/qwen3.5',
+    backend_config=PytorchEngineConfig(enable_prefix_caching=True, prefix_cache_state_budget=2),
+    speculative_config=SpeculativeConfig(method='qwen3_5_mtp', num_speculative_tokens=3, auto_k=True),
+)
+```
+
+DSpark 的服务入口使用同一开关。target 与 draft 须满足下文的缓存条件。
+
+```bash
+lmdeploy serve api_server /models/target --backend pytorch --language-model-only \
+  --enable-prefix-caching --prefix-cache-state-budget 2 \
+  --speculative-algorithm dspark --speculative-draft-model /models/dspark \
+  --speculative-num-draft-tokens 3 --speculative-auto-k
+```
+
+- 每个 batch size 从 K=0 开始，依次尝试 1、2、4 等二次幂以及配置上限。
+  上限为 3 时尝试 0、1、2、3。每个 K 先收集两次有效观测，再按平滑吞吐选 K，
+  并周期性复测其他 K。短请求或很少重复的 batch size 可能在探索结束前就已完成。
+- 所有 TP rank 收到调度器发出的同一个 K。Prefill 可以产出草稿，只有在手草稿宽度
+  与本轮 K 相同的 decode 步才计时。拒绝的候选和停止位置后的 token 不计入收益。
+  计时随现有输出一起回传。
+- 自动与手工表互斥。省略动态选项仍使用固定 K。区别于 vLLM 的
+  [Adaptive Verification](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/)，
+  此处每批统一 K，并在线比较包含 draft 开销的执行步。逐请求验证长度和启动时代价模型
+  尚未移植。
+
+## 手工配置
 
 下例对 1～4 个请求生成并验证最多 3 个候选，对 5～8 个请求使用 2 个，9 个及以上使用 0 个。
 末档的 K 覆盖所有更大的 batch。这里的阈值仅作为语法示例。
@@ -33,6 +70,7 @@ lmdeploy serve api_server /models/target --backend pytorch --language-model-only
 | 配置                            | draft    | target 验证 |
 | ------------------------------- | -------- | ----------- |
 | 只设 `num_speculative_tokens`   | 固定 K   | 固定 K      |
+| 加 `auto_k=True`                | 自动选择 | 共用自动 K  |
 | 只加 `verification_batch_sizes` | 固定 K   | 查验证表    |
 | 只加 `draft_batch_sizes`        | 查生成表 | 查同一张表  |
 | 两张表都加                      | 查生成表 | 查验证表    |
@@ -58,11 +96,24 @@ lmdeploy serve api_server /models/target --backend pytorch --language-model-only
 ## 适用范围与验证
 
 动态配置面向 CUDA 的文本生成。支持单卡和普通 TP 配置，要求 DP=EP=DCP=1，
-并关闭 prefix cache、ReplaySSM、microbatch、routed-expert 输出及外部 KV 传输。
+并关闭 ReplaySSM、microbatch、routed-expert 输出及外部 KV 传输。
 这里的策略按同一批内统一 K 执行。所用模型仍需满足对应 MTP 或 DSpark 的原有支持条件。
 
+可设置 `PytorchEngineConfig(enable_prefix_caching=True)` 与动态 K 配合。
+动态预算沿用模型原有的本地 prefix cache 能力，不扩大模型的缓存支持范围。
+MTP 保留 next-token 缓存身份检查；DSpark 的本地缓存仍要求受支持的 compact
+Qwen3.5/GLM-5.3 target 与无独立状态的 Qwen3DSparkModel draft，并使用对齐的
+prefill checkpoint。混合模型必须同时恢复 KV 和对应的 SSM 状态，不能只复用 KV。
+具体模型、滑动窗口和 checkpoint 选项仍由原有校验决定。
+
+Prefix cache 复用完全相同前缀的 KV，主要减少重复 prefill 和 TTFT；动态 K 调节
+decode 的计算量，两者可以配合。测量时固定缓存开关，并分别记录冷缓存、热缓存、
+缓存命中 token 数和公共前缀长度；不能把缓存预热差异计为动态 K 的收益。
+
 CPU 回归入口如下。覆盖策略、真实张量形状、K=0 恢复、跨批候选、拒绝采样、状态推进、
-两种 anchor 布局，以及两进程 Gloo 的 TP 主从张量广播。Gloo 测试只验证广播协议。
+两种 anchor 布局、缓存命中后的变宽解码，以及两进程 Gloo 的 TP 主从张量广播。
+缓存测试检查调度与 token/位置元数据，不验证 GPU 状态恢复的数值正确性。
+Gloo 测试只验证广播协议。
 
 ```bash
 python -m pytest -q tests/pytorch/spec_decode
