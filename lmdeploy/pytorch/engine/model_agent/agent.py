@@ -38,12 +38,14 @@ from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.adaptive_verification import AdaptiveVerification, profile_forward
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.spec_decode.verification import (
     BatchVerificationPolicy,
     select_verification_inputs,
     verification_query_lengths,
 )
+from lmdeploy.pytorch.spec_decode.verification_groups import merge_verification_groups, select_inputs, select_sampling
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
@@ -149,6 +151,8 @@ class BatchedOutputs:
     decode_checkpoint_mask: torch.Tensor | None = None
     ssm_state_access_id: int | None = None
     spec_decode_ms: float | _DecodeStepTimer | None = None
+    measured_proposal_k: int | None = None
+    verified_lengths: torch.Tensor | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -504,8 +508,11 @@ class BaseModelAgent:
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
         self.auto_k = getattr(specdecode_config, 'auto_k', False)
         self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
+        self.dynamic_sd = getattr(specdecode_config, 'num_speculative_tokens_per_batch_size', None) is not None
+        self.adaptive = (AdaptiveVerification(specdecode_config.num_speculative_tokens)
+                         if getattr(specdecode_config, 'enable_adaptive_verification', False) else None)
         self.verification_policy = (BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
-                                    or self.draft_policy)
+                                    or (None if self.dynamic_sd else self.draft_policy))
 
         # spec decoding
         self.spec_agent = build_spec_agent(specdecode_config,
@@ -636,6 +643,8 @@ class BaseModelAgent:
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
         if skip_warmup:
+            if getattr(self, 'adaptive', None) is not None:
+                raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
             return
@@ -657,6 +666,8 @@ class BaseModelAgent:
 
             # warmup decoding(with cuda graph)
             capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
+            if not capture_batch_sizes and getattr(self, 'adaptive', None) is not None:
+                capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
             if self.cache_config.role == EngineRole.Prefill:
                 # do not warmup decoding for prefill engine
@@ -674,7 +685,8 @@ class BaseModelAgent:
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
                 verification_policy = getattr(self, 'verification_policy', None)
                 widths = verification_query_lengths(verification_policy, getattr(self, 'draft_policy', None),
-                                                    inputs.max_q_seqlen, auto_k=getattr(self, 'auto_k', False))
+                                                    inputs.max_q_seqlen, auto_k=getattr(self, 'auto_k', False),
+                                                    adaptive=getattr(self, 'adaptive', None) is not None)
                 for width in widths:
                     if width != inputs.max_q_seqlen:
                         extra = self.inputs_strategy.make_dummy_extra_inputs(inputs)
@@ -682,12 +694,22 @@ class BaseModelAgent:
                     else:
                         warmup_inputs = inputs
                     for overrides in self.patched_model.get_decode_warmup_variants():
-                        self._forward_impl(warmup_inputs, decode_warmup_kwargs=overrides)
+                        forward = partial(self._forward_impl, warmup_inputs, decode_warmup_kwargs=overrides)
+                        forward()
+                        if getattr(self, 'adaptive', None) is not None:
+                            def target_forward():
+                                hidden, _ = self.spec_agent.update_main_model_outputs(forward(), warmup_inputs)
+                                self.get_logits(hidden)
+                            self.adaptive.costs.target[num_tokens, width] = profile_forward(target_forward)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
             # warmup draft model
             self.spec_agent.warmup(max_batches, self.model_config)
+            if getattr(self, 'adaptive', None) is not None:
+                self.adaptive.costs.draft = self.spec_agent.profile_costs
+                self.adaptive.costs.context = self.spec_agent.context_costs
+                self.adaptive.costs.projection = self.spec_agent.projection_costs
         elapsed_seconds = time.perf_counter() - warmup_start
         if self.rank == 0:
             logger.info(f'Engine warmup completed in {elapsed_seconds:.2f} seconds.')
@@ -1168,6 +1190,110 @@ class BaseModelAgent:
         if output is not None:
             output.decode_checkpoint_mask = mask
 
+    async def _generation_outputs(self, inputs, output, extra_inputs, sampling_inputs, stopping_criteria,
+                                  need_broadcast_next, return_logits=False, return_ce_loss=False,
+                                  all_routed_experts=None):
+        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
+        seq_length = output.get('seq_length', inputs.seq_length)
+        last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
+        extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
+        model_metas = output.get('model_metas')
+
+        if self.need_output:
+            logger.debug(f'<ForwardTask> rank[{self.rank}]: Sampling.')
+
+            (
+                inputs,
+                extra_inputs,
+                stopping_criteria,
+                extra_outputs,
+                next_token_ids,
+                batched_output,
+            ) = await self._shield_postprocess(
+                self._step_postprocess_with_output(
+                    last_logits,
+                    logits,
+                    inputs,
+                    sampling_inputs,
+                    stopping_criteria,
+                    model_metas,
+                    need_broadcast_next,
+                    return_logits=return_logits,
+                    return_ce_loss=return_ce_loss,
+                    seq_length=seq_length,
+                    all_routed_experts=all_routed_experts,
+                    extra_inputs=extra_inputs,
+                ))
+        else:
+            batched_output = None
+            (
+                inputs,
+                next_token_ids,
+                extra_inputs,
+                extra_outputs,
+            ) = await self._shield_postprocess(
+                self._step_postprocess_without_output(
+                    inputs,
+                    last_logits,
+                    extra_inputs,
+                    sampling_inputs,
+                    need_broadcast_next,
+                ))
+
+        return inputs, extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output, model_metas
+
+    def _verification_lengths(self, inputs, extra, next_k, distributed):
+        """The output rank owns the estimator.
+
+        Every TP rank must launch the same groups.
+        """
+        device = inputs.input_ids.device
+        batch = inputs.seq_length.numel()
+        features = None
+        if self.adaptive is None and not extra.mixed_draft_lengths:
+            return np.full(batch, extra.output_draft_token_ids.size(1)), None
+        if self.need_output:
+            available = ((extra.output_draft_token_ids >= 0).sum(-1).cpu().numpy() if extra.mixed_draft_lengths
+                         else np.full(batch, extra.output_draft_token_ids.size(1)))
+            lengths = available
+            if self.adaptive is not None and available.any():
+                config = self.spec_agent.specdecode_config
+                direct = config.method == 'dspark' and config.dspark.enable_confidence_head
+                values = extra.draft_features.float().cpu().numpy()
+                features = None if direct else values
+                probs = values if direct else self.adaptive.probabilities(values)
+                anchor = int(config.method == 'dspark' and not config.dspark.sample_from_anchor)
+                costs = self.adaptive.costs.group_costs(batch, values.shape[1], next_k, config.method, anchor)
+                lengths = self.adaptive.select(probs, available, costs)
+        if distributed:
+            group = self.dist_ctx.attn_tp_group.gpu_group
+            tensor = (torch.as_tensor(lengths, device=device) if self.need_output
+                      else torch.empty(batch, dtype=torch.int64, device=device))
+            dist.broadcast(tensor, src=dist.get_global_rank(group, 0), group=group)
+            if not self.need_output:
+                lengths = tensor.cpu().numpy()
+        return lengths, features
+
+    async def _verify_groups(self, groups, inputs, extra, sampling, stop, broadcast, cache_inputs):
+        """Consume target activations and finish drafting before replaying the
+        next graph."""
+        _restore_cache_checkpoint(inputs, cache_inputs, self.cache_engine, self.state_cache_engine)
+        pieces, order = [], []
+        for k, rows in groups:
+            indices = torch.as_tensor(rows, device=inputs.input_ids.device)
+            sub_inputs = select_inputs(inputs, rows, indices)
+            sub_extra = extra.select_rows(indices).clone(draft_length=extra.draft_length)
+            sub_inputs, sub_extra = select_verification_inputs(sub_inputs, sub_extra, k)
+            sub_sampling = select_sampling(sampling, rows, indices, not order)
+            sub_stop = type(stop)(num_appendable_ids=stop.num_appendable_ids[indices])
+            out = await self._async_model_forward(sub_inputs, return_logits=True)
+            _, sub_extra, sub_stop, _, ids, result, metas = await self._generation_outputs(
+                sub_inputs, out, sub_extra, sub_sampling, sub_stop, broadcast)
+            pieces.append((sub_extra, sub_stop, ids, result, metas))
+            order.extend(rows)
+        _save_cache_checkpoint(inputs, cache_inputs, self.cache_engine, self.state_cache_engine)
+        return merge_verification_groups(pieces, order, inputs.max_q_seqlen, self.agent_strategy)
+
     async def _async_step(
         self,
         inputs: ModelInputs,
@@ -1235,10 +1361,26 @@ class BaseModelAgent:
 
         verification_policy = getattr(self, 'verification_policy', None)
         measure_step = (speculative_k is not None and self.need_output and inputs.is_decoding and not inputs.is_dummy
+                        and not getattr(extra_inputs, 'mixed_draft_lengths', False)
                         and extra_inputs.output_draft_token_ids.size(1) == speculative_k)
+        timer = _DecodeStepTimer() if measure_step else None
         if speculative_k is not None:
             extra_inputs = extra_inputs.clone(draft_length=speculative_k)
+        groups = lengths = fit_features = None
         limit = speculative_k
+        if (inputs.is_decoding and not inputs.is_dummy
+                and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)):
+            limit = None
+            batch = inputs.seq_length.numel()
+            next_k = (speculative_k if speculative_k is not None else
+                      self.draft_policy.select(batch) if self.draft_policy else self.spec_agent.num_spec_tokens)
+            extra_inputs = extra_inputs.clone(draft_length=next_k)
+            lengths, fit_features = self._verification_lengths(inputs, extra_inputs, next_k, need_broadcast_next)
+            distinct = np.unique(lengths)
+            if len(distinct) == 1:
+                limit = int(distinct[0])
+            else:
+                groups = [(int(k), np.flatnonzero(lengths == k).tolist()) for k in distinct]
         if inputs.is_decoding and verification_policy is not None:
             limit = verification_policy.select(inputs.seq_length.numel())
         if inputs.is_decoding and limit is not None:
@@ -1292,9 +1434,7 @@ class BaseModelAgent:
             mtp_cache_engine = self.spec_agent.cache_engine
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
-        # Measure steps with matching available, verified and newly drafted K.
-        timer = _DecodeStepTimer() if measure_step else None
-        output = await self._async_model_forward(
+        output = None if groups is not None else await self._async_model_forward(
             inputs,
             return_logits=return_logits or return_ce_loss,
             cache_inputs=cache_inputs,
@@ -1310,7 +1450,8 @@ class BaseModelAgent:
                 self._push_output(BatchedOutputs.connector_only(connector_output))
             return
 
-        all_routed_experts = output.get('all_routed_experts') if self.need_output and return_routed_experts else None
+        all_routed_experts = (output.get('all_routed_experts')
+                              if output is not None and self.need_output and return_routed_experts else None)
 
         # input-logprob mode is scoring-only: this branch emits compact
         # logprob rows, and falling through would wrongly run sampling /
@@ -1348,56 +1489,27 @@ class BaseModelAgent:
 
             return
 
-        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
-        seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
-        extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
-        model_metas = output.get('model_metas')
-
-        if self.need_output:
-            logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
-
-            (
-                inputs,
-                extra_inputs,
-                stopping_criteria,
-                extra_outputs,
-                next_token_ids,
-                batched_output,
-            ) = await self._shield_postprocess(
-                self._step_postprocess_with_output(
-                    last_logits,
-                    logits,
-                    inputs,
-                    sampling_inputs,
-                    stopping_criteria,
-                    model_metas,
-                    need_broadcast_next,
-                    return_logits=return_logits,
-                    return_ce_loss=return_ce_loss,
-                    seq_length=seq_length,
-                    all_routed_experts=all_routed_experts,
-                    extra_inputs=extra_inputs,
-                ))
+        if groups is None:
+            (inputs, extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output,
+             model_metas) = await self._generation_outputs(inputs, output, extra_inputs, sampling_inputs,
+                                                           stopping_criteria, need_broadcast_next, return_logits,
+                                                           return_ce_loss, all_routed_experts)
         else:
-            batched_output = None
-            (
-                inputs,
-                next_token_ids,
-                extra_inputs,
-                extra_outputs,
-            ) = await self._shield_postprocess(
-                self._step_postprocess_without_output(
-                    inputs,
-                    last_logits,
-                    extra_inputs,
-                    sampling_inputs,
-                    need_broadcast_next,
-                ))
+            (extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output,
+             model_metas) = await self._verify_groups(groups, inputs, extra_inputs, sampling_inputs, stopping_criteria,
+                                                      need_broadcast_next, cache_inputs)
+
+        if lengths is not None and self.need_output:
+            batched_output.verified_lengths = torch.from_numpy(lengths)
+            if fit_features is not None:
+                accepted = (batched_output.next_token_ids >= 0).sum(-1).cpu().numpy() - 1
+                self.adaptive.observe(fit_features, lengths, accepted)
 
         if timer is not None:
             timer.end.record()
             batched_output.spec_decode_ms = timer
+            if getattr(self, 'adaptive', None) is not None:
+                batched_output.measured_proposal_k = speculative_k
 
         if cache_inputs is not None and cache_inputs.decode_save_plan is not None:
             self._save_decode_checkpoints(cache_inputs, inputs, batched_output)

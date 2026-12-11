@@ -37,12 +37,16 @@ class VanillaMarkovHead(nn.Module):
         """Return no recurrent state for a token-only transition bias."""
         return None
 
-    def step(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
+    def transition(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
              state: torch.Tensor | None):
         """Compute draft-vocabulary bias from the previous target token."""
         del hidden_states, state
         embedding = self.markov_w1(token_ids.long())
-        return self.markov_w2(embedding), None
+        return embedding, None
+
+    def step(self, token_ids, hidden_states, state):
+        embedding, state = self.transition(token_ids, hidden_states, state)
+        return self.markov_w2(embedding), state
 
 
 class GatedMarkovHead(VanillaMarkovHead):
@@ -63,7 +67,7 @@ class GatedMarkovHead(VanillaMarkovHead):
         self.gate_proj.weight.requires_grad_(False)
         self.gate_proj.bias.requires_grad_(False)
 
-    def step(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
+    def transition(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
              state: torch.Tensor | None):
         """Return a hidden-conditioned transition bias without recurrent
         state."""
@@ -72,7 +76,7 @@ class GatedMarkovHead(VanillaMarkovHead):
             raise ValueError('Gated DSpark head requires per-position hidden states.')
         embedding = self.markov_w1(token_ids.long())
         gate = torch.sigmoid(self.gate_proj(torch.cat([hidden_states, embedding], dim=-1)))
-        return self.markov_w2(gate.to(embedding.dtype) * embedding), None
+        return gate.to(embedding.dtype) * embedding, None
 
 
 class RNNMarkovHead(VanillaMarkovHead):
@@ -101,7 +105,7 @@ class RNNMarkovHead(VanillaMarkovHead):
                            dtype=dtype,
                            device=device)
 
-    def step(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
+    def transition(self, token_ids: torch.Tensor, hidden_states: torch.Tensor | None,
              state: torch.Tensor | None):
         """Update the recurrent state and return the current draft-vocabulary
         bias."""
@@ -113,7 +117,7 @@ class RNNMarkovHead(VanillaMarkovHead):
         gate = torch.sigmoid(raw_gate)
         candidate = torch.tanh(raw_candidate)
         new_state = gate * state + (1 - gate) * candidate
-        return self.markov_w2(torch.tanh(raw_output)), new_state
+        return torch.tanh(raw_output), new_state
 
 
 def build_dspark_head(config, dtype=None, device=None):
@@ -141,7 +145,8 @@ def build_dspark_head(config, dtype=None, device=None):
 def compute_dspark_proposal_ids(model: nn.Module,
                                 hidden_states: torch.Tensor,
                                 input_ids: torch.Tensor,
-                                query_len: int | None = None) -> torch.Tensor:
+                                query_len: int | None = None,
+                                features: list | None = None) -> torch.Tensor:
     """Run the fixed sequential DSpark proposal inside model forward.
 
     Keeping this tensor-only, fixed-width loop behind the model boundary makes base logits, every Markov step, greedy
@@ -169,9 +174,20 @@ def compute_dspark_proposal_ids(model: nn.Module,
         batch_size, num_spec_tokens, dtype=torch.long,
         device=sample_hidden.device)
     for idx in range(num_spec_tokens):
-        bias, state = model.sequential_head_step(
-            prev, sample_hidden[:, idx], state)
-        draft_ids = (base_logits[:, idx] + bias).argmax(dim=-1)
+        hidden = sample_hidden[:, idx]
+        head = getattr(model, 'confidence_head', None)
+        if features is not None and head is not None:
+            embedding, state = model.markov_head.transition(prev, hidden, state)
+            bias = model.markov_head.markov_w2(embedding)
+            head_input = torch.cat([hidden, embedding], -1) if model.confidence_with_markov else hidden
+            features.append(head(head_input.float()).sigmoid())
+        else:
+            bias, state = model.sequential_head_step(prev, hidden, state)
+        logits = base_logits[:, idx] + bias
+        draft_ids = logits.argmax(dim=-1)
+        if features is not None and head is None:
+            from lmdeploy.pytorch.spec_decode.adaptive_verification import draft_log_odds
+            features.append(draft_log_odds(logits, draft_ids[:, None]))
         prev = model.map_draft_to_target(draft_ids)
         proposal_ids[:, idx].copy_(prev)
     return proposal_ids

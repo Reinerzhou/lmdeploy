@@ -163,4 +163,6 @@ class DSpark(DFlash):
         # prefills merge into an existing decode batch), so retaining the
         # graph-owned view lets another replay overwrite them.  Own the ids
         # before returning them to ARSpecExtraInputs.
+        if 'draft_features' in outputs:
+            extra_inputs.draft_features = outputs['draft_features'][:local_batch].clone()
         return sampled[:local_batch].clone()

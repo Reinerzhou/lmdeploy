@@ -1,10 +1,67 @@
-# MTP 和 DSpark 批级动态投机解码
+# MTP 和 DSpark 动态投机解码
 
 LMDeploy PyTorch Engine 可在每次 forward 前根据该批请求数选择投机长度 K。
 低并发可以多生成候选，高并发可以缩短 draft 和 target 的计算。不同模型、量化方式和
 并行配置的最优 K 需要分别测量。
 
-## 免填 batch 表的自动模式
+## Dynamic SD 和 Adaptive Verification
+
+| 想控制的工作       | 配置                                             | 运行时行为                                                  |
+| ------------------ | ------------------------------------------------ | ----------------------------------------------------------- |
+| 按批量控制 draft   | `num_speculative_tokens_per_batch_size`          | 根据本轮请求数选择下一轮的草稿数                            |
+| 按请求控制 target  | `enable_adaptive_verification=True`              | 每条请求独立选择本轮验证前缀，draft 默认生成到上限          |
+| 同时控制两侧       | 同时设置以上两项                                 | target 在已有候选内选择前缀，draft 根据当前批量生成新的候选 |
+| 两侧都自动且免填表 | `auto_k=True, enable_adaptive_verification=True` | 根据实测吞吐学习批级草稿长度，按请求选择验证长度            |
+
+例如，开启 Qwen3.5 MTP、前缀缓存和两项自动策略：
+
+```python
+from lmdeploy import PytorchEngineConfig, pipeline
+from lmdeploy.messages import SpeculativeConfig
+
+pipe = pipeline(
+    '/models/qwen3.5',
+    backend_config=PytorchEngineConfig(enable_prefix_caching=True, prefix_cache_state_budget=2),
+    speculative_config=SpeculativeConfig(
+        method='qwen3_5_mtp', num_speculative_tokens=3, auto_k=True, enable_adaptive_verification=True,
+    ),
+)
+```
+
+需要复现指定的并发策略时，使用与 vLLM 同名的范围表。以下只演示参数语义：
+
+```bash
+lmdeploy serve api_server /models/target --backend pytorch --language-model-only \
+  --speculative-algorithm dspark --speculative-draft-model /models/dspark \
+  --speculative-num-draft-tokens 3 \
+  --num-speculative-tokens-per-batch-size '[[1,4,3],[8,16,1],[17,64,0]]' \
+  --enable-adaptive-verification
+```
+
+范围按起点排序，首段从 1 开始。空档及末段以后沿用前一段的 K，超过上限时截到上限。
+例如表中 5～7 个请求仍生成 3 个草稿。如果上一轮已生成 3 个，随后批量增至 17，
+Dynamic SD 单独开启时仍可验证在手的 3 个候选，同时下一轮生成 0 个。
+联用 Adaptive Verification 时，本轮可按请求选择验证其中 0～3 个。
+
+### 候选选择和执行
+
+- DSpark 优先使用 checkpoint 声明并加载的置信度头。无置信度头的 DSpark 和
+  MTP 使用候选在 draft logits 中的对数胜算，在线拟合共享斜率和逐位置截距。
+  只用已接受的前缀及首个实际拒绝位置学习，未验证后缀不提供标签。
+- 把每个请求的逐位置接受概率连乘，按前缀存活概率分配预算。在可能的预算中，
+  选择预计提交 token 数除以实测代价最大的一个。K=0 的请求仍执行一个 target token。
+  目标采样、拒绝恢复、停止条件及 logprobs 继续使用现有实现。
+- 启动时以 CUDA event 测量模型的 target、draft 及相关投影或上下文写入。
+  同批请求按实际验证长度分组，使用现有等长图执行。代价模型累加各组开销，
+  TP leader 决定长度并广播。合批和重排保留每行的候选、置信度和 compact 状态。
+- vLLM 在一个可变长度的紧凑批次中验证，LMDeploy 可能执行多个图，并在主机上计算预算。
+  LMDeploy 调度器仍按上限预留空间。预热采用短上下文，各种上下文长度的实际延迟、
+  组间 launch 和同步开销需要 GPU 工作负载测量。
+
+参见 [vLLM Dynamic SD](https://docs.vllm.ai/en/latest/features/speculative_decoding/dynamic_speculative_decoding/)
+和 [vLLM Adaptive Verification](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/)。
+
+## 单独使用免填表的批级自动 K
 
 `auto_k=True` 同时控制 MTP 或 DSpark 的生成和验证。服务端按当前 forward 的请求数
 分别学习 K，使用已提交的 token 数与 target、采样、draft 在 GPU 流上的耗时估算吞吐。
@@ -36,12 +93,10 @@ lmdeploy serve api_server /models/target --backend pytorch --language-model-only
 - 所有 TP rank 收到调度器发出的同一个 K。Prefill 可以产出草稿，只有在手草稿宽度
   与本轮 K 相同的 decode 步才计时。拒绝的候选和停止位置后的 token 不计入收益。
   计时随现有输出一起回传。
-- 自动与手工表互斥。省略动态选项仍使用固定 K。区别于 vLLM 的
-  [Adaptive Verification](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/)，
-  此处每批统一 K，并在线比较包含 draft 开销的执行步。逐请求验证长度和启动时代价模型
-  尚未移植。
+- 启用逐请求验证时，自动 K 只调节下一轮的草稿预算，按该预算归集实际提交数与延迟。
+  指定范围表与自动草稿策略互斥。省略动态选项仍使用固定 K。
 
-## 手工配置
+## 兼容的批级双列表配置
 
 下例对 1～4 个请求生成并验证最多 3 个候选，对 5～8 个请求使用 2 个，9 个及以上使用 0 个。
 末档的 K 覆盖所有更大的 batch。这里的阈值仅作为语法示例。
@@ -86,7 +141,7 @@ lmdeploy serve api_server /models/target --backend pytorch --language-model-only
 - **DSpark** 始终物化 target 上下文 KV。K>0 时，anchor 参与预测的 checkpoint 执行
   K 行查询，独立 anchor 的 checkpoint 执行 K+1 行；两类都执行 K 次 Markov 预测。
   K=0 跳过整次查询。非因果草稿的候选可随查询块长度改变，target 逐位决定接受与替换。
-- **验证** 每轮取当前验证预算与在手候选数的较小值。若两个批次带着不同长度的草稿合并，
+- **旧版双列表验证** 每轮取当前验证预算与在手候选数的较小值。若两个批次带着不同长度的草稿合并，
   首轮只能验证所有行都有的前缀。本轮结束后，两者使用同一批次的新 draft 预算。
   K=0 仅评估 anchor，使用目标模型原有的 logits 处理与采样路径产生一个 token。
 - **状态和统计** 调度器和紧凑 SSM 状态按最大窗口预留。验证端只读取真实候选，

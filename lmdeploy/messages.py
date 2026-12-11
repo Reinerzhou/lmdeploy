@@ -980,6 +980,9 @@ class SpeculativeConfig:
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
         auto_k: Learn a shared MTP or DSpark proposal and verification budget from decode throughput.
+        num_speculative_tokens_per_batch_size: Dynamic SD proposal schedule as inclusive (start, end, K) ranges.
+        enable_adaptive_verification: Choose each request's verification length from estimated acceptance and
+            measured GPU costs. May be combined with Dynamic SD or auto_k.
         verification_batch_sizes: Optional MTP or DSpark verification buckets as
             (inclusive batch upper bound, K) pairs. The final K also covers
             larger batches.
@@ -998,6 +1001,8 @@ class SpeculativeConfig:
     verification_batch_sizes: list[tuple[int, int]] | None = None
     draft_batch_sizes: list[tuple[int, int]] | None = None
     auto_k: bool = False
+    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
+    enable_adaptive_verification: bool = False
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -1014,7 +1019,13 @@ class SpeculativeConfig:
             raise ValueError('auto_k and manual speculative batch schedules are mutually exclusive.')
         if self.auto_k and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1):
             raise ValueError('auto_k requires a positive integer num_speculative_tokens.')
-        if self.auto_k or has_schedule:
+        dynamic = self.num_speculative_tokens_per_batch_size is not None
+        if (dynamic and (self.auto_k or has_schedule)) or (self.enable_adaptive_verification and has_schedule):
+            raise ValueError('Use Dynamic SD and Adaptive Verification independently of the legacy batch policies.')
+        if ((dynamic or self.enable_adaptive_verification)
+                and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1)):
+            raise ValueError('Dynamic SD and adaptive verification require positive integer num_speculative_tokens.')
+        if self.auto_k or has_schedule or dynamic or self.enable_adaptive_verification:
             if self.method not in ('dspark', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
                 raise ValueError('Batch-dependent speculation requires dspark or an MTP method.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy

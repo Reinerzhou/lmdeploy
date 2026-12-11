@@ -311,6 +311,7 @@ class DFlash(BaseSpecProposer):
         skip_query = (not plan.run_query if plan is not None else
                       model_inputs.is_chunk and not model_inputs.is_last_chunk)
         budget = getattr(proposal_ctx, 'num_draft_tokens', None)
+        extra_inputs.draft_features = None
         if skip_query or budget == 0:
             self.materialize_context(model_inputs, extra_inputs, proposal_ctx.cache_engine)
             length = self.num_speculative_tokens if budget is None else budget
@@ -323,6 +324,7 @@ class DFlash(BaseSpecProposer):
 
         return ARSpecExtraInputs(
             output_draft_token_ids=output_draft_ids,
+            draft_features=extra_inputs.draft_features,
             next_token_ids=extra_inputs.next_token_ids,
             num_rejected_tokens=extra_inputs.num_rejected_tokens,
             output_token_ids=extra_inputs.output_token_ids,

@@ -36,7 +36,10 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
-        if (speculative_config.auto_k or speculative_config.verification_batch_sizes is not None
+        schedule = speculative_config.num_speculative_tokens_per_batch_size
+        if (schedule is not None
+                or speculative_config.enable_adaptive_verification or speculative_config.auto_k
+                or speculative_config.verification_batch_sizes is not None
                 or speculative_config.draft_batch_sizes is not None):
             if (engine_config.device_type != 'cuda' or dist_config.dcp != 1
                     or dist_config.dp != 1 or dist_config.ep != 1
@@ -82,6 +85,10 @@ def build_specdecode_config(target_model,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
         )
+        specdecode_config.num_speculative_tokens_per_batch_size = schedule
+        specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
+        if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
+            specdecode_config.model_config.hf_config.adaptive_verification = True
         specdecode_config.auto_k = speculative_config.auto_k
         specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
         specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes

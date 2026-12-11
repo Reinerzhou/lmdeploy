@@ -19,6 +19,13 @@ class DeepseekMTP(BaseSpecProposer):
                     draft_model, 'set_input_embeddings'):
             draft_model.set_input_embeddings(target_model.get_input_embeddings())
 
+    def project_draft_logits(self, hidden_states):
+        draft_model = self.model.get_model() if hasattr(self.model, 'get_model') else self.model
+        if hasattr(draft_model, 'prepare_hidden_states_for_logits'):
+            hidden_states = draft_model.prepare_hidden_states_for_logits(hidden_states)
+            return self.target_model.get_logits(hidden_states), hidden_states
+        return self.get_logits(hidden_states), hidden_states
+
     async def get_outputs(self,
                     model_outputs: dict[str, torch.Tensor],
                     model_inputs: ModelInputs,
@@ -36,12 +43,7 @@ class DeepseekMTP(BaseSpecProposer):
             if uses_topk_buffer:
                 draft_model.compact_topk_indices(last_token_loc)
 
-        if hasattr(draft_model, 'prepare_hidden_states_for_logits'):
-            hidden_states = draft_model.prepare_hidden_states_for_logits(hidden_states)
-            logits = self.target_model.get_logits(hidden_states)
-        else:
-            logits = self.get_logits(hidden_states)
-        target_hidden_states = hidden_states
+        logits, target_hidden_states = self.project_draft_logits(hidden_states)
 
         if uses_topk_buffer:
             model_metas = model_metas or [None] * hidden_states.size(1)
@@ -53,6 +55,9 @@ class DeepseekMTP(BaseSpecProposer):
             self.guided_helper.apply_bitmask(logits, guided_bitmask)
 
         draft_token_ids = logits.argmax(dim=-1, keepdim=True)
+        if getattr(self, 'adaptive_verification', False):
+            from ..adaptive_verification import draft_log_odds
+            model_outputs['draft_features'] = draft_log_odds(logits, draft_token_ids)
         await self.guided_helper.accept_draft_tokens(draft_token_ids, guided_processors)
 
         return draft_token_ids, model_metas, target_hidden_states

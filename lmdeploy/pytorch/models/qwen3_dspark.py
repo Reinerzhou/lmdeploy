@@ -28,6 +28,12 @@ class Qwen3DSparkModel(DFlashDraftModel):
         self.dspark_sample_from_anchor = config.dspark_sample_from_anchor
         self.dspark_draft_query_len = config.dspark_draft_query_len
         self.dspark_num_speculative_tokens = config.dspark_num_speculative_tokens
+        self.adaptive_verification = getattr(config, 'adaptive_verification', False)
+        self.confidence_head = None
+        if self.adaptive_verification and config.enable_confidence_head:
+            self.confidence_with_markov = config.confidence_head_with_markov
+            size = config.hidden_size + (config.markov_rank if self.confidence_with_markov else 0)
+            self.confidence_head = nn.Linear(size, 1, dtype=torch.float32, device=device).requires_grad_(False)
         self.markov_head = build_dspark_head(config, dtype=dtype, device=device)
         # External Speculators checkpoints may either ship an lm_head or omit
         # it and rely on the target head.  Always construct the checkpoint
@@ -96,10 +102,14 @@ class Qwen3DSparkModel(DFlashDraftModel):
             **kwargs)
         if not attn_metadata.is_decoding:
             return hidden_states
+        features = [] if getattr(self, 'adaptive_verification', False) else None
         draft_token_ids = compute_dspark_proposal_ids(
-            self, hidden_states, input_ids, query_len=input_ids.numel() // attn_metadata.q_seqlens.numel())
-        return dict(hidden_states=hidden_states,
-                    draft_token_ids=draft_token_ids)
+            self, hidden_states, input_ids, query_len=input_ids.numel() // attn_metadata.q_seqlens.numel(),
+            features=features)
+        outputs = dict(hidden_states=hidden_states, draft_token_ids=draft_token_ids)
+        if features is not None:
+            outputs['draft_features'] = torch.cat(features, dim=-1)
+        return outputs
 
     def get_outputs_cudagraph(self, output_buffers: dict[str, torch.Tensor],
                               input_ids: torch.Tensor, **kwargs):
@@ -111,6 +121,8 @@ class Qwen3DSparkModel(DFlashDraftModel):
             query_len = draft_token_ids.size(1) + int(not self.dspark_sample_from_anchor)
             batch_size = input_ids.numel() // query_len
             outputs['draft_token_ids'] = draft_token_ids[:batch_size]
+            if 'draft_features' in output_buffers:
+                outputs['draft_features'] = output_buffers['draft_features'][:batch_size]
         return outputs
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
@@ -120,6 +132,11 @@ class Qwen3DSparkModel(DFlashDraftModel):
         own_params = dict(self.named_parameters())
         for raw_name, loaded_weight in weights:
             name = _normalize_dflash_weight_name(raw_name)
+            if name and name.startswith('confidence_head.') and getattr(self, 'confidence_head', None) is not None:
+                key = name.removeprefix('confidence_head.').removeprefix('proj.')
+                load_weight(getattr(self.confidence_head, key), loaded_weight)
+                self._loaded_dspark_weights.add(f'confidence_head.{key}')
+                continue
             if name is None or 'confidence_head.' in name or 't2d' in name:
                 continue
             if 'd2t' in name:
@@ -151,6 +168,8 @@ class Qwen3DSparkModel(DFlashDraftModel):
             if not self.has_own_output_head:
                 required.add('lm_head.weight')
         required.update(f'fc.{name}' for name, _ in self.fc.named_parameters())
+        if getattr(self, 'confidence_head', None) is not None:
+            required.update(('confidence_head.weight', 'confidence_head.bias'))
         missing = required - self._loaded_dspark_weights
         if missing:
             raise ValueError(f'DSpark checkpoint is missing required weights: {", ".join(sorted(missing))}.')

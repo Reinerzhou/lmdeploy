@@ -185,6 +185,8 @@ class CLI:
             'speculative_dflash_block_size',
             'speculative_verification_batch_sizes',
             'speculative_draft_batch_sizes',
+            'num_speculative_tokens_per_batch_size',
+            'enable_adaptive_verification',
             'speculative_auto_k',
         ]
         for key in to_remove:

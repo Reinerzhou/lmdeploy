@@ -23,9 +23,13 @@ from tests.pytorch.engine.test_compact_inputs_maker import _maker
 
 
 @pytest.mark.parametrize('method', ['deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp', 'dspark'])
-@pytest.mark.parametrize('mode', ['draft', 'verification', 'both', 'auto'])
+@pytest.mark.parametrize('mode',
+                         ['draft', 'verification', 'both', 'auto', 'dynamic', 'adaptive', 'combined', 'auto_adaptive'])
 def test_dynamic_config_accepts_local_prefix_cache(monkeypatch, method, mode):
-    tables = {'auto_k': mode == 'auto'}
+    tables = dict(auto_k=mode in ('auto', 'auto_adaptive'),
+                  enable_adaptive_verification=mode in ('adaptive', 'combined', 'auto_adaptive'))
+    if mode in ('dynamic', 'combined'):
+        tables['num_speculative_tokens_per_batch_size'] = [(1, 2, 3), (3, 8, 0)]
     if mode in ('draft', 'both'):
         tables['draft_batch_sizes'] = [(2, 3), (8, 0)]
     if mode in ('verification', 'both'):
@@ -36,13 +40,16 @@ def test_dynamic_config_accepts_local_prefix_cache(monkeypatch, method, mode):
 
     def from_config(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(num_speculative_tokens=kwargs['num_speculative_tokens'])
+        return SimpleNamespace(num_speculative_tokens=kwargs['num_speculative_tokens'],
+                               model_config=SimpleNamespace(hf_config=SimpleNamespace()))
 
     monkeypatch.setattr(SpecDecodeConfig, 'from_config', from_config)
     resolved = build_specdecode_config('unused', config, PytorchEngineConfig(enable_prefix_caching=True),
                                        cache, DistConfig(tp=2))
     assert len(calls) == 1 and calls[0]['target_cache_cfg'] is cache
     assert cache.enable_prefix_caching
+    assert resolved.enable_adaptive_verification == config.enable_adaptive_verification
+    assert resolved.num_speculative_tokens_per_batch_size == config.num_speculative_tokens_per_batch_size
     assert resolved.auto_k == config.auto_k
     assert resolved.draft_batch_sizes == config.draft_batch_sizes
     assert resolved.verification_batch_sizes == config.verification_batch_sizes

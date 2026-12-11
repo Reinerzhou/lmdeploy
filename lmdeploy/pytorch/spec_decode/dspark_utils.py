@@ -189,9 +189,10 @@ def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int,
     if (isinstance(draft_vocab_size, bool) or not isinstance(draft_vocab_size, int)
             or draft_vocab_size <= 0):
         raise ValueError(f'DSpark draft_vocab_size must be positive, got {draft_vocab_size}.')
-    enable_confidence_head = bool(_get(draft_hf_config, 'enable_confidence_head', False))
+    enable_confidence_head = bool(_get(draft_hf_config, 'enable_confidence_head',
+                                       nested_dspark.get('enable_confidence_head', False)))
     confidence_head_with_markov = bool(
-        _get(draft_hf_config, 'confidence_head_with_markov', True))
+        _get(draft_hf_config, 'confidence_head_with_markov', nested_dspark.get('confidence_head_with_markov', False)))
     return DSparkConfig(
         target_layer_ids=target_layer_ids,
         mask_token_id=mask_token_id,

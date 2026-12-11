@@ -62,10 +62,13 @@ def test_dynamic_validation_precedes_model_download(setting):
                                 engine, CacheConfig(8, 64, 0, 0), DistConfig())
 
 
-def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch):
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive):
     from lmdeploy.pytorch import envs
     from lmdeploy.pytorch.config import CacheConfig, DistConfig
+    from lmdeploy.pytorch.engine.model_agent import agent as worker
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.adaptive_verification import AdaptiveVerification
     from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
     from lmdeploy.pytorch.strategies.base.model_inputs import MakeDummyMeta
     monkeypatch.setattr(envs, 'skip_warmup', False)
@@ -86,15 +89,29 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch):
     agent.patched_model = SimpleNamespace(get_capture_batch_sizes=lambda: [1, 4, 8],
                                           get_decode_warmup_variants=lambda: [{}, {'variant': 1}])
     agent._warmup_prefill = lambda: None
-    agent.spec_agent = SimpleNamespace(warmup=lambda *args: None)
+    agent.adaptive = AdaptiveVerification(3) if adaptive else None
+    agent.get_logits = lambda h: h
+    agent.spec_agent = SimpleNamespace(warmup=lambda *args: None,
+                                       profile_costs={}, context_costs={}, projection_costs={},
+                                       update_main_model_outputs=lambda out, _: (out['hidden_states'], out))
+
+    def profile(forward):
+        forward()
+        return 2.5
+
+    monkeypatch.setattr(worker, 'profile_forward', profile)
     calls = []
     def forward(inputs, decode_warmup_kwargs):
         assert inputs.ssm_state_meta.output_state_ids.shape[1] == inputs.max_q_seqlen
         calls.append((inputs.seq_length.numel(), inputs.max_q_seqlen, bool(decode_warmup_kwargs)))
+        return {'hidden_states': inputs.input_ids}
     agent._forward_impl = forward
     agent.warmup()
+    widths = (1, 2, 3, 4) if adaptive else (2, 3, 4)
     assert set(calls) == {(batch, width, variant) for batch in (1, 4, 8)
-                         for width in (2, 3, 4) for variant in (False, True)}
+                          for width in widths for variant in (False, True)}
+    if adaptive:
+        assert agent.adaptive.costs.target == {(b, w): 2.5 for b in (1, 4, 8) for w in widths}
 
 
 def make_inputs(batch=2, device='cpu'):

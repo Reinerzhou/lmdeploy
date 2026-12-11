@@ -34,6 +34,23 @@ class BatchVerificationPolicy:
 
     @classmethod
     def from_config(cls, config, field):
+        schedule = getattr(config, 'num_speculative_tokens_per_batch_size', None)
+        if field == 'draft_batch_sizes' and schedule is not None:
+            if not isinstance(schedule, (tuple, list)) or not schedule:
+                raise ValueError('Dynamic SD requires at least one [start, end, K] range.')
+            if any(not isinstance(row, (tuple, list)) or len(row) != 3
+                   or any(type(n) is not int for n in row) for row in schedule):
+                raise ValueError('Each Dynamic SD range must contain three integers.')
+            ordered = sorted(schedule)
+            if ordered[0][0] != 1:
+                raise ValueError('Dynamic SD ranges must start at batch size 1.')
+            buckets = []
+            for i, (start, end, k) in enumerate(ordered):
+                if end < start or k < 0 or (i and ordered[i - 1][1] >= start):
+                    raise ValueError('Dynamic SD ranges must be non-overlapping, with start <= end and K >= 0.')
+                upper = ordered[i + 1][0] - 1 if i + 1 < len(ordered) else end
+                buckets.append((upper, min(k, config.num_speculative_tokens)))
+            return cls(config.num_speculative_tokens, buckets)
         buckets = getattr(config, field, None)
         return None if buckets is None else cls(config.num_speculative_tokens, buckets)
 
@@ -87,14 +104,15 @@ class AutoSpeculativePolicy:
             return oldest
         return max(widths, key=lambda k: widths[k].tokens / widths[k].milliseconds)
 
-    def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float):
+    def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float,
+                proposal_k: int | None = None):
         """Consume completed CPU outputs; ignore truncated positions after a
         stop."""
         if milliseconds <= 0 or not isfinite(milliseconds):
             return
         batch_size, width = tokens.shape
         widths = self.samples[batch_size]
-        sample = widths[width - 1]
+        sample = widths[width - 1 if proposal_k is None else proposal_k]
         committed = (tokens >= 0).sum(dim=1)
         if stop_pos is not None:
             committed = torch.where(stop_pos >= 0, torch.minimum(committed, stop_pos + 1), committed)
@@ -105,7 +123,9 @@ class AutoSpeculativePolicy:
         sample.last_step = sum(item.observations for item in widths.values())
 
 
-def verification_query_lengths(verify_policy, draft_policy, default_width, *, auto_k=False):
+def verification_query_lengths(verify_policy, draft_policy, default_width, *, auto_k=False, adaptive=False):
+    if adaptive:
+        return tuple(range(default_width, 0, -1))
     if auto_k:
         return tuple(k + 1 for k in reversed(auto_k_candidates(default_width - 1)))
     # The previous batch supplies the available draft length. The current
@@ -149,4 +169,5 @@ def select_verification_inputs(inputs, extra_inputs, length: int):
         seq_logit_length=None,
     )
     return execution, extra_inputs.clone(
+        draft_features=extra_inputs.draft_features[:, :length] if extra_inputs.draft_features is not None else None,
         output_draft_token_ids=extra_inputs.output_draft_token_ids[:, :length].contiguous())

@@ -970,6 +970,8 @@ class SpecDecodeConfig:
     verification_batch_sizes: list[tuple[int, int]] | None = None
     draft_batch_sizes: list[tuple[int, int]] | None = None
     auto_k: bool = False
+    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
+    enable_adaptive_verification: bool = False
 
     @classmethod
     def from_config(
@@ -1079,6 +1081,8 @@ class SpecDecodeConfig:
             # Draft model constructors consume normalized values regardless of
             # whether the source checkpoint used Speculators or dspark_* keys.
             for key, value in (
+                    ('enable_confidence_head', dspark_config.enable_confidence_head),
+                    ('confidence_head_with_markov', dspark_config.confidence_head_with_markov),
                     ('markov_rank', dspark_config.markov_rank),
                     ('markov_head_type', dspark_config.markov_head_type),
                     ('draft_vocab_size', dspark_config.draft_vocab_size),

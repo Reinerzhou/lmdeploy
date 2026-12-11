@@ -37,6 +37,9 @@ class ARSpecExtraInputs(ExtraInputs):
     logprobs: Any = None
     # Scheduler-selected proposal budget for this forward only.
     draft_length: int | None = None
+    preserve_drafts: bool = False
+    mixed_draft_lengths: bool = False
+    draft_features: torch.Tensor | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -62,6 +65,20 @@ class ARSpecExtraInputs(ExtraInputs):
         # Requests can arrive with different proposal widths. The next
         # uniform verification may consume only candidates common to all rows.
         left, right = self.output_draft_token_ids, other.output_draft_token_ids
+        if self.preserve_drafts:
+            width = max(left.size(1), right.size(1))
+
+            def merge_rows(a, b, fill):
+                return torch.cat([torch.nn.functional.pad(x, (0, width - x.size(1)), value=fill) for x in (a, b)])
+
+            return ARSpecExtraInputs(
+                output_draft_token_ids=merge_rows(left, right, -1),
+                draft_features=(merge_rows(self.draft_features, other.draft_features, 0)
+                                if self.draft_features is not None else None),
+                preserve_drafts=True,
+                mixed_draft_lengths=(self.mixed_draft_lengths or other.mixed_draft_lengths
+                                     or left.size(1) != right.size(1)),
+                num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]))
         width = min(left.size(1), right.size(1))
         draft_ids = torch.cat([left[:, :width], right[:, :width]], dim=0)
         rejected = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
@@ -70,11 +87,18 @@ class ARSpecExtraInputs(ExtraInputs):
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""
-        indices = delta.indices
+        return self.select_rows(delta.indices)
+
+    def select_rows(self, indices):
+        """Gather the retained proposal state in the same order as its
+        requests."""
         output_draft_token_ids = self.output_draft_token_ids[indices]
         num_rejected_tokens = self.num_rejected_tokens[indices]
         output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None
-        return ARSpecExtraInputs(output_draft_token_ids=output_draft_token_ids,
+        features = self.draft_features[indices] if self.draft_features is not None else None
+        return ARSpecExtraInputs(preserve_drafts=self.preserve_drafts, mixed_draft_lengths=self.mixed_draft_lengths,
+                                 draft_features=features,
+                                 output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
                                  output_token_ids=output_token_ids,
                                  )
