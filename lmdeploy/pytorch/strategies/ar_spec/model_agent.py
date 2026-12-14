@@ -39,6 +39,11 @@ class ARSpecExtraInputs(ExtraInputs):
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    # Scheduler-selected proposal budget for this forward only.
+    draft_length: int | None = None
+    preserve_drafts: bool = False
+    mixed_draft_lengths: bool = False
+    draft_features: torch.Tensor | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -48,8 +53,11 @@ class ARSpecExtraInputs(ExtraInputs):
                 f'output_token_ids={self.output_token_ids})')
 
     def broadcast(self, src: int, group, async_op=False):
-        dist.broadcast(self.last_token_indices, src=src, group=group, async_op=async_op)
-        dist.broadcast(self.output_token_ids, src=src, group=group, async_op=async_op)
+        # Gloo does not guarantee that waiting for the final collective
+        # fences earlier work. CUDA broadcasts use one ordered NCCL stream.
+        ordered = async_op and self.output_token_ids.is_cuda
+        dist.broadcast(self.last_token_indices, src=src, group=group, async_op=ordered)
+        dist.broadcast(self.output_token_ids, src=src, group=group, async_op=ordered)
         handle = dist.broadcast(self.num_rejected_tokens, src=src, group=group, async_op=async_op)
         return handle
 
@@ -66,18 +74,43 @@ class ARSpecExtraInputs(ExtraInputs):
         if (self.proposal is None) != (other.proposal is None):
             raise RuntimeError('Cannot merge DFlash2 proposal state with missing q.')
         proposal = self.proposal.merge(other.proposal) if self.proposal is not None else None
-        self.output_draft_token_ids = torch.cat([self.output_draft_token_ids, other.output_draft_token_ids], dim=0)
-        self.num_rejected_tokens = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
-        return ARSpecExtraInputs(output_draft_token_ids=self.output_draft_token_ids,
-                                 num_rejected_tokens=self.num_rejected_tokens, proposal=proposal)
+        # Requests can arrive with different proposal widths. The next
+        # uniform verification may consume only candidates common to all rows.
+        left, right = self.output_draft_token_ids, other.output_draft_token_ids
+        if self.preserve_drafts:
+            width = max(left.size(1), right.size(1))
+
+            def merge_rows(a, b, fill):
+                return torch.cat([torch.nn.functional.pad(x, (0, width - x.size(1)), value=fill) for x in (a, b)])
+
+            return ARSpecExtraInputs(
+                output_draft_token_ids=merge_rows(left, right, -1),
+                draft_features=(merge_rows(self.draft_features, other.draft_features, 0)
+                                if self.draft_features is not None else None),
+                preserve_drafts=True,
+                mixed_draft_lengths=(self.mixed_draft_lengths or other.mixed_draft_lengths
+                                     or left.size(1) != right.size(1)),
+                num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]))
+        width = min(left.size(1), right.size(1))
+        draft_ids = torch.cat([left[:, :width], right[:, :width]], dim=0)
+        rejected = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
+        return ARSpecExtraInputs(output_draft_token_ids=draft_ids,
+                                 num_rejected_tokens=rejected, proposal=proposal)
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""
-        indices = delta.indices
+        return self.select_rows(delta.indices)
+
+    def select_rows(self, indices):
+        """Gather the retained proposal state in the same order as its
+        requests."""
         output_draft_token_ids = self.output_draft_token_ids[indices]
         num_rejected_tokens = self.num_rejected_tokens[indices]
         output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None
-        return ARSpecExtraInputs(output_draft_token_ids=output_draft_token_ids,
+        features = self.draft_features[indices] if self.draft_features is not None else None
+        return ARSpecExtraInputs(preserve_drafts=self.preserve_drafts, mixed_draft_lengths=self.mixed_draft_lengths,
+                                 draft_features=features,
+                                 output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
                                  output_token_ids=output_token_ids,
                                  proposal=self.proposal.select(indices) if self.proposal is not None else None,
@@ -208,8 +241,12 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
 
     def make_extra_outputs(self, extra_inputs: ARSpecExtraInputs) -> ARSpecExtraOutputs:
         """Create extra outputs."""
-        output = ARSpecExtraOutputs(draft_token_ids=extra_inputs.output_draft_token_ids)
-        return output
+        # The host scheduler reserves Kmax slots for every row. Carry the
+        # actual candidates separately in extra_inputs on the worker.
+        ids = extra_inputs.output_draft_token_ids
+        if ids is not None and ids.size(1) < self.num_spec_tokens:
+            ids = torch.nn.functional.pad(ids, (0, self.num_spec_tokens - ids.size(1)), value=-1)
+        return ARSpecExtraOutputs(draft_token_ids=ids)
 
     def post_sampling(self, inputs: 'ModelInputs', logits: torch.Tensor, next_token_ids: torch.LongTensor,
                       extra_inputs: ARSpecExtraInputs):
@@ -221,7 +258,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         with torch.inference_mode():
             batch_size = inputs.seq_length.size(0)
             next_token_ids = inputs.input_ids.new_zeros(batch_size)
-            output_len = self.num_spec_tokens + 1 if inputs.is_decoding else 1
+            output_len = inputs.max_q_seqlen if inputs.is_decoding else 1
             extra_inputs.next_token_ids = next_token_ids
             extra_inputs.last_token_indices = inputs.seq_length.new_zeros(batch_size)
             extra_inputs.output_draft_token_ids = inputs.input_ids.new_zeros((batch_size, self.num_spec_tokens))
@@ -235,7 +272,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         """Broadcast next token ids and extra inputs."""
         tp_gpu_group = dist_ctx.attn_tp_group.gpu_group
         rank = dist.get_global_rank(tp_gpu_group, 0)
-        dist.broadcast(next_token_ids, src=rank, group=tp_gpu_group, async_op=True)
+        dist.broadcast(next_token_ids, src=rank, group=tp_gpu_group, async_op=next_token_ids.is_cuda)
         handle = extra_inputs.broadcast(src=rank, group=tp_gpu_group, async_op=True)
         yield
         handle.wait()

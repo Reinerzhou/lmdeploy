@@ -2,6 +2,7 @@
 """Resolve speculative model configuration and distributed capabilities."""
 import copy
 import os
+from dataclasses import replace
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
@@ -36,6 +37,24 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
+        schedule = speculative_config.num_speculative_tokens_per_batch_size
+        if (schedule is not None
+                or speculative_config.enable_adaptive_verification or speculative_config.auto_k
+                or speculative_config.verification_batch_sizes is not None
+                or speculative_config.draft_batch_sizes is not None):
+            # A block proposer can use a single synchronized query across EP ranks.
+            distributed_dspark = (speculative_config.method == 'dspark' and dist_config.dp == dist_config.ep
+                                   and dist_config.dp > 1 and dist_config.attn_tp == 1
+                                   and speculative_config.auto_k and speculative_config.enable_adaptive_verification)
+            if (engine_config.device_type != 'cuda' or dist_config.dcp != 1
+                    or ((dist_config.dp != 1 or dist_config.ep != 1) and not distributed_dspark)
+                    or engine_config.enable_microbatch
+                    or engine_config.enable_return_routed_experts
+                    or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
+                    or cache_config.role != EngineRole.Hybrid):
+                raise ValueError('Batch verification requires CUDA MTP or DSpark with DP=EP=DCP=1 '
+                                 '(or TP1 DP=EP DSpark with Auto K and adaptive verification) and without '
+                                 'ReplaySSM, microbatch, routed-expert output, or KV transfer.')
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
@@ -72,6 +91,14 @@ def build_specdecode_config(target_model,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
         )
+        specdecode_config.num_speculative_tokens_per_batch_size = schedule
+        specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
+        if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
+            specdecode_config.model_config.hf_config.adaptive_verification = True
+            specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
+        specdecode_config.auto_k = speculative_config.auto_k
+        specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
+        specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
         if dist_config.dp > 1 or dist_config.ep > 1:
             if engine_config.enable_microbatch:

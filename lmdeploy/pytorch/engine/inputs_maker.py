@@ -30,6 +30,7 @@ from lmdeploy.pytorch.long_context import (
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.spec_decode.verification import AutoSpeculativePolicy
 from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -144,6 +145,7 @@ class InputsMakerConfig:
     enable_replayssm: bool = False
     interleaved_prefill_tokens: int = 0
     dp_prefill_period: int = 0
+    auto_k_capacity: int | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -158,6 +160,8 @@ class InputsMakerConfig:
             kwargs['prefill_interval'] = prefill_interval
         return InputsMakerConfig(
             spec_decoding=engine.specdecode_config is not None,
+            auto_k_capacity=(engine.specdecode_config.num_speculative_tokens
+                             if getattr(engine.specdecode_config, 'auto_k', False) else None),
             max_batches=cache_config.max_batches,
             max_prefill_token_num=cache_config.max_prefill_token_num,
             role=cache_config.role,
@@ -796,6 +800,8 @@ class InputsMakerAsync:
     decoding paths interpret them downstream.
     """
 
+    auto_speculation: AutoSpeculativePolicy | None = None
+
     def __init__(
         self,
         executor: 'ExecutorBase',
@@ -815,6 +821,8 @@ class InputsMakerAsync:
         self.adapter_manager = adapter_manager
         self.config = config
         self.spec_decoding = config.spec_decoding
+        if config.auto_k_capacity is not None:
+            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity)
         self.kernel_blocks_per_kv = config.block_size // config.kernel_block_size
         self.kernel_block_arange = torch.arange(self.kernel_blocks_per_kv, dtype=self.torch_int_dtype)
 
@@ -1709,6 +1717,8 @@ class InputsMakerAsync:
         if forward_inputs is None:
             return None, None
         next_running = forward_inputs.pop('running')
+        if self.auto_speculation is not None and next_running:
+            forward_inputs['speculative_k'] = self.auto_speculation.select(len(next_running))
         inputs = forward_inputs['inputs']
         if (inputs is not None and not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk)
                 and any(seq.pd_prompt_tokens is not None for seq in next_running)):

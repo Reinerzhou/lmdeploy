@@ -99,9 +99,19 @@ def get_speculative_config(args):
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
+            num_speculative_tokens_per_batch_size=getattr(args, 'num_speculative_tokens_per_batch_size', None),
+            enable_adaptive_verification=getattr(args, 'enable_adaptive_verification', False),
+            auto_k=getattr(args, 'speculative_auto_k', False),
+            draft_batch_sizes=getattr(args, 'speculative_draft_batch_sizes', None),
+            verification_batch_sizes=getattr(args, 'speculative_verification_batch_sizes', None),
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
+    elif (getattr(args, 'num_speculative_tokens_per_batch_size', None) is not None
+          or getattr(args, 'enable_adaptive_verification', False) or getattr(args, 'speculative_auto_k', False)
+          or getattr(args, 'speculative_verification_batch_sizes', None) is not None
+          or getattr(args, 'speculative_draft_batch_sizes', None) is not None):
+        raise ValueError('A speculative batch schedule requires --speculative-algorithm.')
     return speculative_config
 
 
@@ -919,6 +929,19 @@ class ArgumentHelper:
                                 type=int,
                                 default=1,
                                 help='The number of speculative tokens to generate per step')
+
+        spec_group.add_argument('--num-speculative-tokens-per-batch-size', type=json.loads,
+                                help='Dynamic SD proposal schedule as JSON [[first_batch,last_batch,K],...].')
+        spec_group.add_argument('--enable-adaptive-verification', action='store_true',
+                                help='Choose a verification prefix per request from acceptance and measured costs.')
+        spec_group.add_argument('--speculative-auto-k', action='store_true',
+                                help='Learn MTP or DSpark draft and verification K from decode throughput.')
+        spec_group.add_argument('--speculative-verification-batch-sizes', type=json.loads, default=None,
+                                help='MTP or DSpark target verification buckets as JSON [[batch_upper_bound,K],...]. '
+                                'The last K also applies above the final bound.')
+        spec_group.add_argument('--speculative-draft-batch-sizes', type=json.loads, default=None,
+                                help='MTP or DSpark proposal budgets as JSON [[batch_upper_bound,K],...]. '
+                                'The same limits apply to verification unless configured separately.')
 
         spec_group.add_argument(
             '--speculative-dflash-block-size',

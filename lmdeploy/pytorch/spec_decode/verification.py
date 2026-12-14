@@ -1,0 +1,184 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Batch-level proposal and verification budgets for speculative decoding."""
+from dataclasses import dataclass, replace
+from math import isfinite
+
+import torch
+
+
+@dataclass(frozen=True)
+class BatchVerificationPolicy:
+    """Select K using inclusive, strictly increasing batch upper bounds.
+
+    The final bucket also covers larger batches. Zero selects a target-only token.
+    """
+
+    capacity: int
+    buckets: list[tuple[int, int]]
+
+    def __post_init__(self):
+        if type(self.capacity) is not int or self.capacity < 1:
+            raise ValueError('num_speculative_tokens must be a positive integer.')
+        if not isinstance(self.buckets, (list, tuple)) or not self.buckets:
+            raise ValueError('The batch schedule must contain at least one [batch_upper_bound, K] pair.')
+        previous = 0
+        for entry in self.buckets:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise ValueError('Each verification bucket must be [batch_upper_bound, K].')
+            bound, length = entry
+            if (type(bound) is not int or bound <= previous or type(length) is not int
+                    or not 0 <= length <= self.capacity):
+                raise ValueError('Verification bounds must increase and K must be in [0, num_speculative_tokens].')
+            previous = bound
+        object.__setattr__(self, 'buckets', tuple(tuple(entry) for entry in self.buckets))
+
+    @classmethod
+    def from_config(cls, config, field):
+        schedule = getattr(config, 'num_speculative_tokens_per_batch_size', None)
+        if field == 'draft_batch_sizes' and schedule is not None:
+            if not isinstance(schedule, (tuple, list)) or not schedule:
+                raise ValueError('Dynamic SD requires at least one [start, end, K] range.')
+            if any(not isinstance(row, (tuple, list)) or len(row) != 3
+                   or any(type(n) is not int for n in row) for row in schedule):
+                raise ValueError('Each Dynamic SD range must contain three integers.')
+            ordered = sorted(schedule)
+            if ordered[0][0] != 1:
+                raise ValueError('Dynamic SD ranges must start at batch size 1.')
+            buckets = []
+            for i, (start, end, k) in enumerate(ordered):
+                if end < start or k < 0 or (i and ordered[i - 1][1] >= start):
+                    raise ValueError('Dynamic SD ranges must be non-overlapping, with start <= end and K >= 0.')
+                upper = ordered[i + 1][0] - 1 if i + 1 < len(ordered) else end
+                buckets.append((upper, min(k, config.num_speculative_tokens)))
+            return cls(config.num_speculative_tokens, buckets)
+        buckets = getattr(config, field, None)
+        return None if buckets is None else cls(config.num_speculative_tokens, buckets)
+
+    def select(self, batch_size: int) -> int:
+        if batch_size <= 0:
+            raise ValueError('Verification requires a non-empty batch.')
+        for bound, length in self.buckets:
+            if batch_size <= bound:
+                return length
+        return self.buckets[-1][1]
+
+    @property
+    def query_lengths(self) -> tuple[int, ...]:
+        return tuple(sorted({length + 1 for _, length in self.buckets}, reverse=True))
+
+
+def auto_k_candidates(capacity: int) -> tuple[int, ...]:
+    """Bound graph warmup to logarithmically many widths, including both
+    endpoints."""
+    # Include the widely used three- and five-token operating points
+    # within an eight-token DSpark window.
+    if capacity == 8:
+        return (3, 5, 8, 2, 4, 1, 0)
+    return (0, *(1 << i for i in range((capacity - 1).bit_length())), capacity)
+
+
+@dataclass
+class _WidthSample:
+    observations: int = 0
+    last_step: int = 0
+    tokens: float = 0.0
+    milliseconds: float = 0.0
+
+
+class AutoSpeculativePolicy:
+    """Compare committed tokens per millisecond at a similar active batch
+    size."""
+
+    def __init__(self, capacity: int):
+        self.candidates = auto_k_candidates(capacity)
+        self.samples: dict[int, dict[int, _WidthSample]] = {}
+
+    @staticmethod
+    def _bucket(batch_size: int) -> int:
+        # Nearby high-concurrency batches share graphs and often have
+        # too few consecutive steps to collect a complete set of probes.
+        return batch_size if batch_size <= 16 else (batch_size + 7) // 8 * 8
+
+    def select(self, batch_size: int) -> int:
+        batch_size = self._bucket(batch_size)
+        if batch_size not in self.samples:
+            self.samples[batch_size] = {k: _WidthSample() for k in self.candidates}
+        widths = self.samples[batch_size]
+        for k, sample in widths.items():
+            if sample.observations < 2:
+                return k
+        # Retry alternatives under changing prompt mix. Keep selecting the probe
+        # until a completed step actually measured its draft AND verification K.
+        step = sum(sample.observations for sample in widths.values())
+        oldest = min(widths, key=lambda k: widths[k].last_step)
+        if step - widths[oldest].last_step >= 32 * len(widths):
+            return oldest
+        return max(widths, key=lambda k: widths[k].tokens / widths[k].milliseconds)
+
+    def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float,
+                proposal_k: int | None = None):
+        """Consume completed CPU outputs; ignore truncated positions after a
+        stop."""
+        if milliseconds <= 0 or not isfinite(milliseconds):
+            return
+        batch_size, width = tokens.shape
+        widths = self.samples[self._bucket(batch_size)]
+        sample = widths[width - 1 if proposal_k is None else proposal_k]
+        committed = (tokens >= 0).sum(dim=1)
+        if stop_pos is not None:
+            committed = torch.where(stop_pos >= 0, torch.minimum(committed, stop_pos + 1), committed)
+        weight = 1.0 if sample.observations == 0 else 0.25
+        sample.tokens += weight * (committed.sum().item() - sample.tokens)
+        sample.milliseconds += weight * (milliseconds - sample.milliseconds)
+        sample.observations += 1
+        sample.last_step = sum(item.observations for item in widths.values())
+
+
+def verification_query_lengths(verify_policy, draft_policy, default_width, *, auto_k=False, adaptive=False):
+    if adaptive:
+        return tuple(range(default_width, 0, -1))
+    if auto_k:
+        return tuple(k + 1 for k in sorted(auto_k_candidates(default_width - 1), reverse=True))
+    # The previous batch supplies the available draft length. The current
+    # batch supplies the verification limit. Their minimum can come from either.
+    widths = {width for policy in (verify_policy, draft_policy) if policy is not None
+              for width in policy.query_lengths}
+    return tuple(sorted(widths, reverse=True)) or (default_width,)
+
+
+def select_verification_inputs(inputs, extra_inputs, length: int):
+    """Create an execution view without modifying retained full-width drafts.
+
+    Rejection counts refer only to this verification window. Unverified draft suffixes never participate in acceptance
+    or history/state advancement.
+    """
+    if not inputs.is_decoding:
+        return inputs, extra_inputs
+    length = min(length, extra_inputs.output_draft_token_ids.size(1))
+    width = length + 1
+    old_width = inputs.max_q_seqlen
+    if not 1 <= width <= old_width:
+        raise ValueError('Verification width must fit the retained candidate window.')
+    if width == old_width:
+        return inputs, extra_inputs
+    batch = inputs.seq_length.numel()
+    mrope = inputs.mrope_pos_ids
+    if mrope is not None:
+        mrope = mrope.reshape(3, batch, old_width)[:, :, :width].reshape(3, -1).contiguous()
+    state = inputs.ssm_state_meta
+    if state is not None:
+        state = replace(state, output_state_ids=state.output_state_ids[:, :width].contiguous())
+    execution = inputs.clone(
+        input_ids=inputs.input_ids.reshape(batch, old_width)[:, :width].reshape(1, -1).contiguous(),
+        seq_length=torch.full_like(inputs.seq_length, width),
+        max_q_seqlen=width,
+        max_kv_seqlen=inputs.max_kv_seqlen - old_width + width,
+        sum_kv_seqlen=inputs.sum_kv_seqlen + batch * (width - old_width),
+        mrope_pos_ids=mrope,
+        ssm_state_meta=state,
+        logits_indices=None,
+        seq_logit_length=None,
+    )
+    return execution, extra_inputs.clone(
+        draft_features=extra_inputs.draft_features[:, :length] if extra_inputs.draft_features is not None else None,
+        output_draft_token_ids=extra_inputs.output_draft_token_ids[:, :length].contiguous())

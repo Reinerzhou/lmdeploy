@@ -151,7 +151,7 @@ Qwen/Qwen3.5-35B-A3B \
 ### DSpark
 
 DSpark 使用 DFlash 风格的并行草稿骨干网络，并通过轻量的从左到右 Markov
-校正引入块内依赖。LMDeploy 的首个实现使用固定验证窗口。草稿 token 采用确定性
+校正引入块内依赖。默认使用固定的草稿和验证窗口。草稿 token 采用确定性
 生成，目标验证则通过通用拒绝采样器同时支持贪心和非贪心采样。Qwen3.5 使用独立的
 DSpark 草稿 checkpoint。
 
@@ -184,6 +184,33 @@ lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
   --speculative-draft-model jinzex/Qwen3.5-35B-A3B-DSpark \
   --speculative-num-draft-tokens 3
 ```
+
+#### GLM-5.3-Flash 动态投机解码
+
+同时开启以下两个选项，无需配置 batch 与 K 的映射表。示例保持本地前缀缓存和
+Mooncake Store 关闭。
+
+```shell
+lmdeploy serve api_server zai-org/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype auto \
+  --speculative-algorithm dspark \
+  --speculative-draft-model RedHatAI/GLM-5.3-Flash-speculator.dspark \
+  --speculative-num-draft-tokens 8 \
+  --speculative-auto-k --enable-adaptive-verification
+```
+
+Auto K 根据相近批量下每毫秒提交的 token 数选择下一轮草稿长度，并定期探索
+其他长度。8 是草稿上限。Adaptive Verification 利用草稿模型的置信度头和预热耗时，
+选择本轮要验证的候选前缀。验证长度为 0 时仍生成一个目标 token，草稿长度为 0 时
+仍将已提交的上下文写入草稿缓存。
+
+TP 模式可以按请求的验证长度分组执行 CUDA Graph。注意力 TP=1 且 DP=EP
+（例如 DP8/EP8）时，各 rank 通过已有的 DP 元数据通信汇总预期提交量，统一
+本轮验证长度和下一轮草稿长度。空闲 rank 也参与通信。更多图形状会增加启动时间
+和显存占用。请保留预热，动态模式暂不支持 P/D 分离、KV 传输、微批重叠、
+DCP 和 ReplaySSM。
+
+#### DSpark 缓存
 
 DSpark 默认启用 CUDA Graph，支持 DP/EP 并行推理。
 Qwen3.5 搭配 `Qwen3DSparkModel` 草稿模型时，还支持本地前缀缓存，

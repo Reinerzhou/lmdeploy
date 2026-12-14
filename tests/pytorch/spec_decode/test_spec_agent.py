@@ -48,16 +48,13 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
 
 @pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
 @pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
-def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
+@pytest.mark.parametrize('num_spec_tokens', [1, 2, 3])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy, num_spec_tokens):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
     batch_size = 2
-    num_spec_tokens = 2
     num_positions = num_spec_tokens + 1
     vocab_size = 16
-    expected_target_ids = torch.tensor([
-        [3, 4, 5],
-        [6, 7, 8],
-    ])
+    expected_target_ids = torch.arange(3, 3 + batch_size * num_positions).reshape(batch_size, num_positions)
     target_logits = torch.full(
         (batch_size * num_positions, vocab_size),
         -100.0,
@@ -118,7 +115,7 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
     )
     rejection_sampler = _RecordingRejectionSampler()
     agent = object.__new__(SpecModelAgent)
-    agent.num_spec_tokens = num_spec_tokens
+    agent.num_spec_tokens = 3  # Capacity can exceed the current verification window.
     agent.specdecode_config = SimpleNamespace(model_config=None)
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     agent.guided_helper = _GuidedHelper()
@@ -1000,7 +997,7 @@ def test_dflash_proposer_api_uses_explicit_context_not_spec_agent():
     assert proposer.proposal_method == ProposalMethod.DIFFUSION
     assert not hasattr(proposer, 'input_mode')
     assert not hasattr(proposer, 'proposal_mode')
-    assert tuple(ProposalContext.__dataclass_fields__) == ('cache_engine', )
+    assert tuple(ProposalContext.__dataclass_fields__) == ('cache_engine', 'num_draft_tokens')
 
 
 def test_dflash_proposer_requires_explicit_proposal_context():
@@ -1245,3 +1242,41 @@ def test_mtp_chunk_uses_known_successor_and_final_prefill_uses_sample():
     inputs.prefill_next_token_ids = None
     draft, _ = agent._prepare_inputs_from_main(inputs, extra)
     assert draft.input_ids.tolist() == [[11, 12, 99]]
+
+
+@pytest.mark.parametrize('budget', [0, 1, 2, 3])
+@pytest.mark.parametrize('auto_k', [False, True])
+def test_mtp_dynamic_budget_limits_forwards_and_keeps_context(budget, auto_k):
+    from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
+    inputs, extras = _make_non_last_chunk_inputs()
+    inputs.is_chunk = False
+    agent = object.__new__(SpecModelAgent)
+    agent.proposer = _DummyProposer()
+    agent.num_spec_tokens = 3
+    if auto_k:
+        extras.draft_length = budget
+    else:
+        agent.draft_policy = BatchVerificationPolicy(3, [(1, 3), (2, budget)])
+    agent.guided_helper = GuidedSpecHelper()
+    forwards = []
+    agent._forward_impl = lambda x: forwards.append(x.input_ids.clone()) or {}
+    outputs = asyncio.run(agent.async_model_forward(inputs, extras, None))
+    assert len(forwards) == max(1, budget)
+    assert agent.proposer.get_outputs_calls == budget
+    torch.testing.assert_close(outputs.output_draft_token_ids, torch.arange(budget).expand(2, budget))
+
+
+def test_zero_verification_uses_target_sampling_and_logprobs():
+    agent = object.__new__(SpecModelAgent)
+    agent.guided_helper = GuidedSpecHelper()
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    inputs, extras = _make_non_last_chunk_inputs()
+    inputs.is_chunk = False
+    extras.output_draft_token_ids = torch.empty((2, 0), dtype=torch.long)
+    extras.target_logits = torch.tensor([[1., 4., 2.], [3., 1., 2.]])
+    sampling = SamplingInputs(batch_size=2, max_top_k=1, max_num_logprobs=1, logits_processors=[[], []])
+    out = asyncio.run(agent.async_sampling_logits(inputs, extras, sampling))
+    assert out.output_token_ids.tolist() == [[1], [0]]
+    assert out.num_rejected_tokens.tolist() == [0, 0]
+    assert out.last_token_indices.tolist() == [0, 1]
+    assert out.logprobs.indices[:, 0].tolist() == [1, 0]

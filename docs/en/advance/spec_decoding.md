@@ -154,8 +154,8 @@ tokens to `block_size - 1`.
 ### DSpark
 
 DSpark uses a parallel DFlash-style draft backbone followed by a lightweight
-left-to-right Markov correction. The first LMDeploy implementation uses a
-fixed verification window. Draft proposals are deterministic, while target
+left-to-right Markov correction. By default, the proposal and verification
+windows are fixed. Draft proposals are deterministic, while target
 verification supports both greedy and non-greedy sampling through the common
 rejection sampler. Qwen3.5 and GLM-5.3-Flash use separate DSpark draft checkpoints.
 For GLM-5.3-Flash, set the target to `zai-org/GLM-5.3-Flash` and the draft to
@@ -190,6 +190,38 @@ lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
   --speculative-draft-model jinzex/Qwen3.5-35B-A3B-DSpark \
   --speculative-num-draft-tokens 3
 ```
+
+#### Dynamic DSpark for GLM-5.3-Flash
+
+Use both flags below to let the engine choose the draft and verification
+lengths without a batch-size schedule. The example leaves prefix caching
+and Mooncake Store disabled.
+
+```shell
+lmdeploy serve api_server zai-org/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype auto \
+  --speculative-algorithm dspark \
+  --speculative-draft-model RedHatAI/GLM-5.3-Flash-speculator.dspark \
+  --speculative-num-draft-tokens 8 \
+  --speculative-auto-k --enable-adaptive-verification
+```
+
+Auto K measures committed tokens per millisecond at similar batch sizes
+and periodically probes other draft lengths. Eight is an upper bound.
+Adaptive verification uses the draft checkpoint's confidence head and
+warmup timings to decide how many of the previous proposals to verify.
+A zero-length verification still produces a target token. A zero-length
+proposal still writes committed context to the draft cache.
+
+TP can run separate CUDA graphs for groups of requests with different
+verification lengths. With attention TP=1 and DP=EP (e.g. DP8/EP8), the
+workers aggregate expected token counts in the DP metadata exchange and
+choose a common verification length and a common next draft length.
+Idle ranks participate in the same collectives. Extra graph shapes cost
+startup time and GPU memory. Keep warmup enabled. Dynamic mode excludes
+P/D disaggregation, KV transfer, microbatch overlap, DCP and ReplaySSM.
+
+#### DSpark caching
 
 DSpark enables CUDA Graph by default and supports DP/EP parallel inference.
 Qwen3.5 with a `Qwen3DSparkModel` draft also supports local prefix caching, including with DP/EP.

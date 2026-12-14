@@ -36,6 +36,7 @@ class ProposalContext:
     """Explicit runtime dependencies for a non-autoregressive proposer."""
 
     cache_engine: CacheEngine | None
+    num_draft_tokens: int | None = None
 
 
 @dataclass(frozen=True)

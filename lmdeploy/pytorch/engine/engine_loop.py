@@ -465,10 +465,13 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            num_draft_tokens = self.config.num_speculative_tokens
-            if num_draft_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                num_accepted_tokens = (batched_outputs.next_token_ids[idx] > -1).sum() - 1
-                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens.item())
+            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+                tokens = batched_outputs.next_token_ids[idx]
+                verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
+                verified = int(verified_lengths[idx]) if verified_lengths is not None else tokens.numel() - 1
+                if verified:
+                    accepted = (tokens > -1).sum().item() - 1
+                    spec_info = dict(num_draft_tokens=verified, num_accepted_tokens=accepted)
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
@@ -633,6 +636,15 @@ class EngineLoop:
         if out.next_token_ids is None:
             return
         self._prefill_stall = None
+        # Prefetch can complete a step for a request that has already stopped.
+        # Compare throughput only when this whole batch still commits its output.
+        if (getattr(out, 'spec_decode_ms', None) is not None
+                and all(seq.status == MessageStatus.RUNNING for seq in running)):
+            policy = self.inputs_maker.auto_speculation
+            if getattr(out, 'measured_proposal_k', None) is None:
+                policy.observe(out.next_token_ids, out.stop_pos, out.spec_decode_ms)
+            else:
+                policy.observe(out.next_token_ids, out.stop_pos, out.spec_decode_ms, proposal_k=out.measured_proposal_k)
         step_outputs = self._make_infer_outputs(out, running=running, model_inputs=model_inputs, delta=delta)
         # _make_infer_outputs advances history; only then can soft reservations
         # be released.
