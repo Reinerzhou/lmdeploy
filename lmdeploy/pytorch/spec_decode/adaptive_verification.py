@@ -130,7 +130,19 @@ class AdaptiveVerification:
         """
         batch, width = probabilities.shape
         survival = np.cumprod(np.clip(probabilities, 0, 1), axis=1)
+        # The survival ordering can miss a profitable single graph when
+        # confidence differs across rows. Always compare the best uniform prefix.
+        common = int(available.min())
+        uniform = (batch + np.r_[0, survival[:, :common].sum(axis=0).cumsum()]) / costs[:common + 1, batch]
+        best = int(uniform.argmax())
+        if batch == 1:
+            return np.array([best])
+        # Any mixed plan launches at least two groups. Even verifying all
+        # available candidates cannot beat this bound at low occupancy.
         valid = np.arange(width) < available[:, None]
+        upper_tokens = batch + survival.sum(where=valid, dtype=np.float64)
+        if 2 * costs[:, 1:batch].min() * uniform[best] >= upper_tokens:
+            return np.full(batch, best)
         slots = np.flatnonzero(valid)
         order = slots[np.argsort(-survival.ravel()[slots], kind='stable')]
         if not order.size:
@@ -138,20 +150,24 @@ class AdaptiveVerification:
         positions = order % width
         # Each admission moves one request from group k to k+1. Evaluate
         # all budgets using the measured costs for the resulting group sizes.
-        changes = np.zeros(order.size)
-        for k in range(width + 1):
-            steps = (positions == k - 1).astype(int) - (positions == k)
-            affected = np.flatnonzero(steps)
-            start = batch if k == 0 else 0
-            sizes = start + np.cumsum(steps[affected])
-            changes[affected] += costs[k, sizes] - costs[k, sizes - steps[affected]]
-        total = costs[0, batch] + np.r_[0, np.cumsum(changes)]
+        total = np.empty(order.size + 1)
+        total[0] = costs[0, batch]
+        sizes = np.zeros(width + 1, dtype=np.intp)
+        sizes[0] = batch
+        # Bound the temporary matrix for unusually long draft windows.
+        block = max(1, 65536 // (width + 1))
+        groups = np.arange(width + 1)[:, None]
+        for start in range(0, order.size, block):
+            moves = positions[start:start + block]
+            steps = np.zeros((width + 1, moves.size), dtype=np.intp)
+            columns = np.arange(moves.size)
+            steps[moves, columns] = -1
+            steps[moves + 1, columns] = 1
+            steps[:, 0] += sizes
+            np.cumsum(steps, axis=1, out=steps)
+            total[start + 1:start + 1 + moves.size] = costs[groups, steps].sum(axis=0)
+            sizes = steps[:, -1]
         expected = batch + np.r_[0, np.cumsum(survival.ravel()[order])]
-        # The survival ordering can miss a profitable single graph when
-        # confidence differs across rows. Always compare the best uniform prefix.
-        common = int(available.min())
-        uniform = (batch + np.r_[0, survival[:, :common].sum(axis=0).cumsum()]) / costs[:common + 1, batch]
-        best = int(uniform.argmax())
         scores = expected / total
         budget = scores.argmax()
         if uniform[best] >= scores[budget]:

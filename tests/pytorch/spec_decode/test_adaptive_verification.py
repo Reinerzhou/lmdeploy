@@ -289,3 +289,42 @@ def test_profiled_costs_include_next_draft_on_original_budget(method):
             else:
                 draft = 0.2 + k + 1 + max(0, next_k - 1) * 1.2 + 0.5 * next_k
             np.testing.assert_allclose(costs[k], np.arange(3) * (k + 1 + draft))
+
+
+@pytest.mark.parametrize('batch', [1, 2, 8, 32])
+def test_adaptive_matches_explicit_budget_search(batch):
+    rng = np.random.default_rng(5236 + batch)
+    policy = AdaptiveVerification(8)
+    for common in [False, True]:
+        for overhead in [0.01, 1., 10.]:
+            probabilities = rng.uniform(.1, .99, (batch, 8))
+            available = np.full(batch, 8) if common else rng.integers(0, 9, size=batch)
+            costs = overhead + np.arange(batch + 1) * np.linspace(.01, .15, 9)[:, None]
+            costs[:, 0] = 0
+            survival = np.cumprod(probabilities, axis=1)
+            prefix = np.column_stack((np.ones(batch), 1 + survival.cumsum(axis=1)))
+
+            def score(lengths):
+                groups = np.bincount(lengths, minlength=9)
+                return prefix[np.arange(batch), lengths].sum() / costs[np.arange(9), groups].sum()
+
+            lengths = np.zeros(batch, dtype=int)
+            reference = max(score(np.full(batch, k)) for k in range(available.min() + 1))
+            for slot in np.argsort(-survival.ravel(), kind='stable'):
+                row, pos = divmod(slot, 8)
+                if pos < available[row]:
+                    lengths[row] += 1
+                    reference = max(reference, score(lengths))
+            actual = policy.select(probabilities, available, costs)
+            assert (actual <= available).all()
+            assert score(actual) == pytest.approx(reference)
+
+
+def test_mixed_budget_preserves_group_sizes_across_blocks():
+    # The optimal split comes after the first block of budget transitions.
+    batch, width = 512, 16
+    probs = np.ones((batch, width))
+    probs[300:] = 0.
+    costs = (1 + np.arange(width + 1)[:, None] * .5) * np.arange(batch + 1)
+    lengths = AdaptiveVerification(width).select(probs, np.full(batch, width), costs)
+    np.testing.assert_array_equal(lengths, np.where(np.arange(batch) < 300, width, 0))
