@@ -208,6 +208,9 @@ lmdeploy serve api_server zai-org/GLM-5.3-Flash \
 
 Auto K measures committed tokens per millisecond at similar batch sizes
 and periodically probes other draft lengths. Eight is an upper bound.
+With both options enabled, TP4 starts new requests with the full draft
+window. A small prefill batch can then join a larger decode batch without
+limiting the other requests to a short initial draft.
 Adaptive verification uses the draft checkpoint's confidence head and
 warmup timings to decide how many of the previous proposals to verify.
 A zero-length verification still produces a target token. A zero-length

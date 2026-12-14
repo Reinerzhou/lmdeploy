@@ -1717,9 +1717,17 @@ class InputsMakerAsync:
         if forward_inputs is None:
             return None, None
         next_running = forward_inputs.pop('running')
-        if self.auto_speculation is not None and next_running:
-            forward_inputs['speculative_k'] = self.auto_speculation.select(len(next_running))
         inputs = forward_inputs['inputs']
+        if self.auto_speculation is not None and next_running:
+            # A prefill batch counts new arrivals, not the decode batch they
+            # will join. A short initial draft can cap every row of a shared
+            # verification graph. Let adaptive DSpark trim the first window
+            # once the merged batch and its confidence scores are available.
+            spec = self.executor.specdecode_config if inputs is not None and not inputs.is_decoding else None
+            if spec is not None and spec.method == 'dspark' and spec.enable_adaptive_verification:
+                forward_inputs['speculative_k'] = spec.num_speculative_tokens
+            else:
+                forward_inputs['speculative_k'] = self.auto_speculation.select(len(next_running))
         if (inputs is not None and not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk)
                 and any(seq.pd_prompt_tokens is not None for seq in next_running)):
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()

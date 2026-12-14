@@ -60,6 +60,35 @@ def test_learns_by_batch_from_time_acceptance_and_stops():
     assert policy.select(1) == 0
 
 
+@pytest.mark.parametrize('method,adaptive,initial', [
+    ('dspark', True, 8),
+    ('dspark', False, 3),
+    ('deepseek_mtp', True, 3),
+])
+def test_prefill_draft_does_not_limit_shared_adaptive_verification(method, adaptive, initial):
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.auto_speculation = AutoSpeculativePolicy(8)
+    maker.config = SimpleNamespace(enable_decode_checkpoints=False)
+    maker.scheduler = Mock()
+    spec = SimpleNamespace(method=method, enable_adaptive_verification=adaptive, num_speculative_tokens=8)
+    maker.executor = SimpleNamespace(forward_async=AsyncMock(), specdecode_config=spec)
+    maker.do_prefill = lambda: True
+    inputs = Mock(is_decoding=False, is_dummy=False, is_chunk=False)
+    maker._make_forward_inputs = lambda *_: dict(running=[SimpleNamespace(pd_prompt_tokens=None)], inputs=inputs,
+                                                  delta=None, cache_inputs=None)
+    prefill, _ = asyncio.run(maker.send_next_inputs())
+    assert prefill['speculative_k'] == initial
+    if initial == 8:
+        assert not maker.auto_speculation.samples
+
+    # The merged decode still explores according to the active batch.
+    maker.do_prefill = lambda: False
+    maker._make_forward_inputs = lambda *_: dict(running=[object()] * 64, inputs=None, delta=Mock(), cache_inputs=None)
+    decode, _ = asyncio.run(maker.send_next_inputs())
+    assert decode['speculative_k'] == 3
+    assert 64 in maker.auto_speculation.samples
+
+
 def test_prefetched_results_train_the_measured_width():
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.auto_speculation = AutoSpeculativePolicy(1)
