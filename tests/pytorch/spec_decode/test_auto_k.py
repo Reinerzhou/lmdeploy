@@ -248,19 +248,26 @@ def test_profile_compares_adaptive_and_full_windows_and_ignores_delayed_samples(
     for _ in range(64):
         assert policy.select_step(32) == (3, True)
         complete(3, False, 2)
-    assert policy.select_step(32) == (3, False)
-    complete(3, False, .01)
-    complete(3, True, float('nan'))
-    for _ in range(4):
-        assert policy.select_step(32) == (3, False)
-        complete(3, True, 1)
-    for _ in range(64):
-        assert policy.select_step(32) == (3, False)
-        complete(3, True, 1)
-    for _ in range(4):
+    assert policy.select_step(32) == (8, True)
+    complete(3, False, .01)  # delayed timing from the previous width
+    complete(8, False, float('nan'))
+    for _ in range(8):
         assert policy.select_step(32) == (8, True)
         complete(8, False, 2)
-    assert policy.select_step(32) == (8, True)
+    assert policy.trials[32].incumbent == (8, True)
+    for _ in range(64):
+        assert policy.select_step(32) == (8, True)
+        complete(8, False, 2)
+    for _ in range(4):
+        assert policy.select_step(32) == (3, True)
+        complete(3, False, 2)
+    for _ in range(64):
+        assert policy.select_step(32) == (8, True)
+        complete(8, False, 2)
+    for _ in range(8):
+        assert policy.select_step(32) == (8, False)
+        complete(8, True, .5)  # same proposal, three actual committed tokens
+    assert policy.trials[32].incumbent == (8, False)
     assert policy.select_step(1) == (8, True)
 
 
@@ -273,3 +280,38 @@ def test_profile_hysteresis_normalizes_rows_and_respects_stops():
         assert policy.select_step(64) == (8, False)
         policy.observe(torch.ones(64, 9), torch.full((64,), 2), .99, proposal_k=8, adaptive=True)
     assert policy.select_step(64) == (8, True)
+
+
+@pytest.mark.parametrize('noisy', [False, True])
+def test_profile_rejects_one_lucky_block_or_within_baseline_variation(noisy):
+    policy = AutoSpeculativePolicy(8, [(1, 8)])
+    for step in range(64):
+        assert policy.select_step(1) == (8, True)
+        length = 8 if noisy and step < 16 else 4
+        policy.observe(torch.ones(1, length), None, 1., proposal_k=8)
+    # Six tokens per step beats the average by >3%. For a noisy baseline
+    # this is within normal variation. Otherwise require confirmation.
+    for _ in range(4):
+        assert policy.select_step(1) == (8, False)
+        policy.observe(torch.ones(1, 6), None, 1., proposal_k=8, adaptive=True)
+    if not noisy:
+        for _ in range(4):
+            assert policy.select_step(1) == (8, False)
+            policy.observe(torch.ones(1, 4), None, 1., proposal_k=8, adaptive=True)
+    assert policy.select_step(1) == (8, True)
+
+
+def test_profile_aborts_unmeasurable_probe_and_discards_late_result():
+    policy = AutoSpeculativePolicy(8, [(1, 3)])
+    for _ in range(64):
+        assert policy.select_step(1) == (3, True)
+        policy.observe(torch.ones(1, 4), None, 1., proposal_k=3)
+    for _ in range(16):
+        assert policy.select_step(1) == (8, True)
+    assert policy.select_step(1) == (3, True)
+    policy.observe(torch.ones(1, 9), None, .01, proposal_k=8)
+    assert policy.trials[1].block.observations == 0
+    for _ in range(64):
+        assert policy.select_step(1) == (3, True)
+        policy.observe(torch.ones(1, 4), None, 1., proposal_k=3)
+    assert policy.select_step(1) == (3, False)

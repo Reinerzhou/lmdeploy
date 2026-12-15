@@ -218,9 +218,11 @@ proposal still writes committed context to the draft cache.
 
 For DSpark with DP=EP=1 you can optionally pass `--speculative-auto-k-profile '[[1,8],[32,5],[64,3]]'`.
 Replace these illustrative `[batch, K]` pairs with results measured on the same model, hardware and workload.
-The nearest point initializes each active decode bucket. After 64 valid samples, the scheduler tests another
-verification mode at the same K or another calibrated K for four samples. It switches when committed tokens
-per row per millisecond improve by more than 3%. Uniform drafts can use full verification without synchronizing
+The nearest point initializes each active decode bucket. The scheduler groups 64 valid observations into
+16 blocks of four. It tests widths in descending order, trying the other verification mode at the current K.
+Two consecutive challenger blocks must each beat the fourth-fastest baseline block and improve overall
+committed tokens per row per millisecond by more than 3%. A trial lasts at most 16 dispatches in its bucket.
+Uniform drafts can use full verification without synchronizing
 per-row length decisions. Mixed drafts always use adaptive verification. Omitting the profile retains online
 exploration and per-step adaptive verification.
 

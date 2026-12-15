@@ -101,31 +101,63 @@ class _ProfileTrial:
     alternatives: tuple[int, ...]
     probe: tuple[int, bool] | None = None
     cursor: int = 0
+    block: _WidthSample = field(default_factory=_WidthSample)
     baseline: _WidthSample = field(default_factory=_WidthSample)
-    trial: _WidthSample = field(default_factory=_WidthSample)
+    rates: list[float] = field(default_factory=list)
+    threshold: float = 0.
+    confirming: bool = False
+    dispatches: int = 0
+
+    def _finish(self):
+        self.probe = None
+        self.block = _WidthSample()
+        self.baseline = _WidthSample()
+        self.rates.clear()
+        self.confirming = False
+        self.dispatches = 0
+
+    def select(self) -> tuple[int, bool]:
+        # Mixed or prefetched steps may never return an eligible timing.
+        # Bound time spent on a challenger even if no observation arrives.
+        if self.probe is not None:
+            if self.dispatches >= 16:
+                self._finish()
+            else:
+                self.dispatches += 1
+        return self.probe or self.incumbent
 
     def observe(self, mode, tokens_per_row, milliseconds):
-        # Ignore delayed work from the previous mode in a prefetched step.
         if mode != (self.probe or self.incumbent):
             return
-        sample = self.trial if self.probe else self.baseline
-        sample.tokens += tokens_per_row
-        sample.milliseconds += milliseconds
-        sample.observations += 1
+        block = self.block
+        block.tokens += tokens_per_row
+        block.milliseconds += milliseconds
+        block.observations += 1
+        if block.observations < 4:
+            return
+        self.block = _WidthSample()
+        rate = block.tokens / block.milliseconds
         if self.probe is None:
-            if sample.observations < 64:
+            self.rates.append(rate)
+            self.baseline.tokens += block.tokens
+            self.baseline.milliseconds += block.milliseconds
+            if len(self.rates) < 16:
                 return
+            # A four-step sample can look fast just because acceptance varies.
+            # Compare like-sized blocks and require a second consecutive win.
+            mean = self.baseline.tokens / self.baseline.milliseconds
+            self.threshold = max(1.03 * mean, sorted(self.rates)[-4])
             current, full = self.incumbent
-            choices = [(current, not full)] + [(k, True) for k in self.alternatives if k != current]
-            self.probe = choices[self.cursor % len(choices)]
+            k = self.alternatives[self.cursor % len(self.alternatives)]
+            self.probe = (k, not full if k == current else True)
             self.cursor += 1
-        elif sample.observations >= 4:
-            rate = self.trial.tokens / self.trial.milliseconds
-            if rate > 1.03 * self.baseline.tokens / self.baseline.milliseconds:
-                self.incumbent = self.probe
-            self.probe = None
-            self.baseline = _WidthSample()
-            self.trial = _WidthSample()
+        elif rate <= self.threshold:
+            self._finish()
+        elif self.confirming:
+            self.incumbent = self.probe
+            self._finish()
+        else:
+            self.confirming = True
 
 
 class AutoSpeculativePolicy:
@@ -155,8 +187,7 @@ class AutoSpeculativePolicy:
             # approximate client concurrency only while the queue is full.
             _, k = min(self.profile, key=lambda p: max(p[0] / bucket, bucket / p[0]))
             self.trials[bucket] = _ProfileTrial((k, True), self.candidates)
-        state = self.trials[bucket]
-        return state.probe or state.incumbent
+        return self.trials[bucket].select()
 
     def select(self, batch_size: int) -> int:
         return self.select_step(batch_size)[0]
