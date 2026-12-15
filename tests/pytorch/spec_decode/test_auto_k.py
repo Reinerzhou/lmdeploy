@@ -410,3 +410,92 @@ def test_unanswered_profile_refills_drafts_without_promoting_a_probe():
     assert policy.select_step(128) == (3, True)
     policy.observe(torch.ones(128, 4), None, 1., proposal_k=3)
     assert trial.unanswered == 0 and trial.block.observations == 1
+
+
+def _promote_short_adaptive(batch, k):
+    policy = AutoSpeculativePolicy(8, [(batch, k)])
+    for _ in range(200):
+        proposal, full = policy.select_step(batch)
+        ms = 8. if proposal > k else 2. if full else 1.
+        policy.observe(torch.ones(batch, proposal + 1), None, ms, proposal_k=proposal, adaptive=not full)
+        if policy.trials[batch].incumbent == (k, False):
+            return policy
+    pytest.fail('The adaptive challenger did not win')
+
+
+@pytest.mark.parametrize('batch,k,verified', [(8, 5, 5), (128, 3, 3), (8, 5, 2)])
+def test_short_adaptive_profile_keeps_learning_across_prefills(monkeypatch, batch, k, verified):
+    from lmdeploy.pytorch.engine.model_agent import agent as worker
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+    from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+    def retained(n, width):
+        return ARSpecExtraInputs(output_draft_token_ids=torch.ones(n, width, dtype=torch.long),
+                                 preserve_drafts=True, draft_features=torch.ones(n, width),
+                                 num_rejected_tokens=torch.zeros(n, dtype=torch.long))
+
+    policy = _promote_short_adaptive(batch, k)
+    trial = policy.trials[batch]
+    cursor = trial.cursor
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank, agent.need_output = 0, True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = None
+    agent.step_inputs = agent.adaptive = Mock()
+    view = make_dummy_inputs(batch, 9, True, device='cpu')
+    view.is_dummy = False
+    ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    monkeypatch.setattr(worker, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    monkeypatch.setattr(worker, '_DecodeStepTimer', Mock)
+    outputs = []
+    agent._push_output = outputs.append
+    agent._async_model_forward = AsyncMock(return_value={})
+    agent._verification_lengths = Mock(return_value=(np.full(batch, verified), None))
+
+    async def generate(inputs, output, extra, *args):
+        assert inputs.max_q_seqlen == verified + 1 and extra.draft_length == k
+        tokens = torch.ones(batch, verified + 1, dtype=torch.long)
+        return inputs, extra, None, None, tokens[:, 0], BatchedOutputs(tokens, None), None
+
+    agent._generation_outputs = generate
+
+    async def run():
+        for _ in range(64):
+            assert policy.select_step(batch) == (k, False)
+            extra = retained(batch - 1, k).merge(retained(1, 8))
+            agent._get_inputs_from_delta = lambda *_: (view, extra, Mock(), Mock())
+            await agent._async_step(None, delta=Mock(), speculative_k=k)
+            out = outputs.pop()
+            assert out.spec_decode_ms is not None and out.measured_proposal_k == k
+            assert (out.verified_lengths == verified).all()
+            policy.observe(out.next_token_ids, None, 1., proposal_k=out.measured_proposal_k, adaptive=True)
+
+        # A row that consumed the wider prefill draft cannot time the short policy.
+        agent._verification_lengths.return_value = (np.array([k] * (batch - 1) + [8]), None)
+        tokens = torch.ones(batch, 9, dtype=torch.long)
+        agent._verify_groups = AsyncMock(return_value=(extra, None, None, tokens[:, 0],
+                                                        BatchedOutputs(tokens, None), None))
+        await agent._async_step(None, delta=Mock(), speculative_k=k)
+        assert outputs.pop().spec_decode_ms is None
+
+    asyncio.run(run())
+    assert trial.cursor == cursor + 1
+
+
+def test_unmeasurable_adaptive_baseline_recovers_without_reusing_late_samples():
+    policy = _promote_short_adaptive(8, 5)
+    trial = policy.trials[8]
+    cursor = trial.cursor
+    for _ in range(5):
+        assert policy.select_step(8) == (5, False)
+        policy.observe(torch.ones(8, 4), None, 1., proposal_k=5, adaptive=True)
+    assert trial.block.observations == 1 and len(trial.rates) == 1 and trial.baseline.tokens == 16
+    for _ in range(16):
+        assert policy.select_step(8) == (5, False)
+    assert policy.select_step(8) == (8, True)
+    policy.observe(torch.ones(8, 4), None, .01, proposal_k=5, adaptive=True)
+    policy.observe(torch.ones(8, 9), None, .01, proposal_k=8)
+    assert trial.block.observations == trial.baseline.tokens == 0 and not trial.rates
+    for _ in range(64):
+        assert policy.select_step(8) == (5, True)
+        policy.observe(torch.ones(8, 6), None, 1., proposal_k=5)
+    assert trial.cursor == cursor + 1

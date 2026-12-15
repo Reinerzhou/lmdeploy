@@ -131,9 +131,13 @@ class _ProfileTrial:
                 self.dispatches += 1
         if self.probe is None:
             if self.unanswered >= 16:
-                # Refill every retained row once. The next full-window
-                # baseline can then run even if short rows kept joining.
-                # An untimed step never becomes a win or a synthetic sample.
+                # A refill alone cannot make a mixed adaptive workload
+                # measurable. Restart its baseline in full-window mode,
+                # dropping partial adaptive samples and keeping the cursor.
+                k, full = self.incumbent
+                if not full:
+                    self.incumbent = (k, True)
+                    self._finish()
                 self.unanswered = 0
                 return self.alternatives[0], True
             self.unanswered += 1

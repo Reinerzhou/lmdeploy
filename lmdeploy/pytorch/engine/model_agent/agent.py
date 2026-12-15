@@ -1410,8 +1410,16 @@ class BaseModelAgent:
         measure_step = False
         if speculative_k is not None and self.need_output and inputs.is_decoding and not inputs.is_dummy:
             available = extra_inputs.output_draft_token_ids.size(1)
-            measure_step = (available >= speculative_k if uniform else
-                            not mixed and available == speculative_k)
+            if uniform:
+                measure_step = available >= speculative_k
+            elif mixed:
+                # A prefill can supply more candidates than the incumbent.
+                # Time adaptive verification over a complete shared prefix,
+                # never a short-row fallback or a transition from another K.
+                measure_step = (dp == 1 and not speculative_full_window and getattr(self, 'adaptive', None) is not None
+                                and 0 < speculative_k == extra_inputs.common_draft_length)
+            else:
+                measure_step = available == speculative_k
         timer = _DecodeStepTimer() if measure_step else None
         dp_verification = None
         groups = lengths = fit_features = None
@@ -1435,6 +1443,10 @@ class BaseModelAgent:
             extra_inputs = extra_inputs.clone(draft_length=next_k)
             lengths, fit_features = self._verification_lengths(inputs, extra_inputs, next_k, need_broadcast_next)
             distinct = np.unique(lengths)
+            # Adaptive prefixes may be shorter than the proposal. If a new
+            # row used its wider prefill draft, this is not a steady K step.
+            if timer is not None and mixed and distinct[-1] > speculative_k:
+                timer = None
             if len(distinct) == 1:
                 limit = int(distinct[0])
             else:
