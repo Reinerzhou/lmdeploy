@@ -1725,14 +1725,17 @@ class InputsMakerAsync:
             # will join. A short initial draft can cap every row of a shared
             # verification graph. Let adaptive DSpark trim the first window
             # once the merged batch and its confidence scores are available.
-            spec = self.executor.specdecode_config if inputs is not None and not inputs.is_decoding else None
-            if spec is not None and spec.method == 'dspark' and spec.enable_adaptive_verification:
-                forward_inputs['speculative_k'] = spec.num_speculative_tokens
-            else:
+            if inputs is None or (inputs.is_decoding and not inputs.is_dummy):
                 k, full = self.auto_speculation.select_step(len(next_running))
                 forward_inputs['speculative_k'] = k
                 if full:
                     forward_inputs['speculative_full_window'] = True
+            elif not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk):
+                spec = self.executor.specdecode_config
+                if spec.method == 'dspark' and spec.enable_adaptive_verification:
+                    forward_inputs['speculative_k'] = spec.num_speculative_tokens
+                else:
+                    forward_inputs['speculative_k'] = self.auto_speculation.prefill_length(len(next_running))
         if (inputs is not None and not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk)
                 and any(seq.pd_prompt_tokens is not None for seq in next_running)):
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()

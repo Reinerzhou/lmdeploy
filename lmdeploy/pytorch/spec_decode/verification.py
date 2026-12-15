@@ -110,6 +110,7 @@ class _ProfileTrial:
     threshold: float = 0.
     confirming: bool = False
     dispatches: int = 0
+    unanswered: int = 0
 
     def _finish(self):
         self.probe = None
@@ -118,6 +119,7 @@ class _ProfileTrial:
         self.rates.clear()
         self.confirming = False
         self.dispatches = 0
+        self.unanswered = 0
 
     def select(self) -> tuple[int, bool]:
         # Mixed or prefetched steps may never return an eligible timing.
@@ -127,11 +129,20 @@ class _ProfileTrial:
                 self._finish()
             else:
                 self.dispatches += 1
+        if self.probe is None:
+            if self.unanswered >= 16:
+                # Refill every retained row once. The next full-window
+                # baseline can then run even if short rows kept joining.
+                # An untimed step never becomes a win or a synthetic sample.
+                self.unanswered = 0
+                return self.alternatives[0], True
+            self.unanswered += 1
         return self.probe or self.incumbent
 
     def observe(self, mode, tokens_per_row, milliseconds):
         if mode != (self.probe or self.incumbent):
             return
+        self.unanswered = 0
         block = self.block
         block.tokens += tokens_per_row
         block.milliseconds += milliseconds
@@ -210,15 +221,20 @@ class AutoSpeculativePolicy:
     def select(self, batch_size: int) -> int:
         return self.select_step(batch_size)[0]
 
-    def _select_online(self, batch_size: int) -> int:
+    def prefill_length(self, batch_size: int) -> int:
+        """Read the online draft budget without dispatching a decode trial."""
+        return self._select_online(batch_size, advance=False)
+
+    def _select_online(self, batch_size: int, *, advance=True) -> int:
         batch_size = self._bucket(batch_size)
         if batch_size not in self.samples:
+            if not advance:
+                return self.candidates[0]
             self.samples[batch_size] = {k: _WidthSample() for k in self.candidates}
         widths = self.samples[batch_size]
         # Continuous merges can make a particular width impossible to time.
         # Bound its trial in dispatches, independently of valid observations.
         step = self._dispatches.get(batch_size, 0) + 1
-        self._dispatches[batch_size] = step
         interval = 32 * len(widths)
         ready = [k for k, sample in widths.items() if sample.retry_at <= step]
         if not ready:
@@ -231,6 +247,9 @@ class AutoSpeculativePolicy:
             k = min(ready, key=lambda k: widths[k].last_step)
             if step - widths[k].last_step <= interval:
                 k = max(ready, key=lambda k: widths[k].tokens / widths[k].milliseconds)
+        if not advance:
+            return k
+        self._dispatches[batch_size] = step
         sample = widths[k]
         sample.unanswered += 1
         if sample.unanswered >= 16:

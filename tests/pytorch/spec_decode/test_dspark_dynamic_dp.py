@@ -268,3 +268,65 @@ def test_dp_kpool_uses_common_bound_even_if_leader_has_short_context(bound, deco
                                num_tokens=torch.tensor([16, 8, 4]))
         step.resolve(view, meta, votes)
         assert step.verified == expected
+
+
+@pytest.mark.parametrize('batch', [16, 17, 31, 32])
+def test_target_projection_only_charges_unpadded_tokens(batch):
+    policy = AdaptiveVerification(1)
+    costs = policy.costs
+    costs.use_graphs = True
+    for b in (1, 16, 32):
+        for w in (1, 2):
+            costs.target[b, w] = 10.
+            costs.target_projection[b, w] = .25 * b * w
+            costs.context[b, w] = 1.
+        costs.draft[b, 1] = 1.
+    rates = costs.group_costs(batch, 1, 1, 'dspark', 0)
+    np.testing.assert_allclose(rates[:, batch], [12 + .25 * batch, 12 + .5 * batch])
+    if batch == 17:
+        selected = policy.select(np.full((batch, 1), .33), np.ones(batch, dtype=int), rates)
+        assert selected.tolist() == [1] * batch
+
+
+@pytest.mark.parametrize('graph', [False, True])
+@pytest.mark.parametrize('next_k', [0, 1, 3])
+def test_mtp_replay_buckets_and_unpadded_projection(graph, next_k):
+    costs = AdaptiveVerification(1).costs
+    costs.use_graphs = graph
+    for b in (1, 16, 32):
+        for w in (1, 2):
+            costs.target[b, w] = .5
+            costs.draft[b, w] = b * w
+        costs.projection[b, 1] = .1 * b
+    table = costs.group_costs(17, 1, next_k, 'qwen3_5_mtp', 0)
+    for v in (0, 1):
+        expected = .5 + (32 if graph else 17) * (v + 1 + max(0, next_k - 1)) + 1.7 * next_k
+        assert table[v, 17] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('proposal,expected', [(0, 0), (1, 1)])
+def test_mixed_dp_uses_largest_query_batch_and_decode_proposal(proposal, expected):
+    config = SimpleNamespace(dspark=SimpleNamespace(enable_confidence_head=True, sample_from_anchor=True))
+    views, steps = [], []
+    for n in (1, 32):
+        policy = AdaptiveVerification(3)
+        costs = policy.costs
+        costs.use_graphs = True
+        for b in (1, 32):
+            for w in range(1, 5):
+                costs.target[b, w] = w - .1
+                costs.context[b, w] = .1
+                # Deliberately inconsistent local measurements. Every
+                # peer must use the padded query rank's common curve.
+                costs.draft[b, w] = .1 * b if n == 32 and w == 1 else .01
+        view, extra = make_inputs(n)
+        view.is_decoding = n == 1
+        extra.draft_features = torch.full((n, 3), .5)
+        steps.append(DistributedVerification.prepare(view, extra, proposal if n == 1 else 3, policy, config))
+        views.append(view)
+    votes = torch.tensor([s.values() for s in steps])
+    for view, step in zip(views, steps):
+        meta = SimpleNamespace(is_decoding=torch.tensor([1, 0]), is_dummy=torch.tensor([0, 0]),
+                               batch_size=torch.tensor([1, 32]), num_tokens=torch.tensor([4, 128]))
+        step.resolve(view, meta, votes)
+        assert (step.proposal, step.verified) == (proposal, expected)

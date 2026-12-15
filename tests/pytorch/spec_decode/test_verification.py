@@ -94,7 +94,8 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
         get_decode_warmup_variants=lambda: [{'kpool_all_fit': False}, {'kpool_all_fit': True}])
     agent._warmup_prefill = lambda: None
     agent.adaptive = AdaptiveVerification(3) if adaptive else None
-    agent.get_logits = lambda h: h
+    projected = []
+    agent.get_logits = lambda h: projected.append(h.numel())
     agent.spec_agent = SimpleNamespace(warmup=lambda *args: None,
                                        profile_costs={}, context_costs={}, projection_costs={},
                                        update_main_model_outputs=lambda out, _: (out['hidden_states'], out))
@@ -117,6 +118,8 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
     if adaptive:
         assert agent.adaptive.costs.target == {(b, w): 2.5 for b in (1, 4, 8) for w in widths}
         assert agent.adaptive.costs.target_all_fit == {(b, w): 1.5 for b in (1, 4, 8) for w in widths}
+        assert agent.adaptive.costs.target_projection == {(b, w): 2.5 for b in (1, 4, 8) for w in widths}
+        assert sorted(projected) == sorted(b * w for b in (1, 4, 8) for w in widths for _ in range(2))
         assert agent.adaptive.costs.kpool_limit == 2051
         assert agent.adaptive.costs.use_graphs
 

@@ -704,18 +704,24 @@ class BaseModelAgent:
                         warmup_inputs.dp_meta.dp_is_decoding = True
                     for overrides in self.patched_model.get_decode_warmup_variants():
                         forward = partial(self._forward_impl, warmup_inputs, decode_warmup_kwargs=overrides)
-                        forward()
+                        output = forward()
                         if getattr(self, 'adaptive', None) is not None:
-                            def target_forward():
-                                hidden, _ = self.spec_agent.update_main_model_outputs(forward(), warmup_inputs)
-                                self.get_logits(hidden)
                             costs = self.adaptive.costs
                             table = costs.target
                             if overrides.get('kpool_all_fit'):
                                 from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
                                 costs.kpool_limit = kpool_all_fit_limit(self.patched_model.get_model().config)
                                 table = costs.target_all_fit
-                            table[num_tokens, width] = profile_forward(target_forward)
+                            table[num_tokens, width] = profile_forward(forward)
+                            # Graph replay returns unpadded hidden states. The
+                            # vocabulary projection runs outside the graph.
+                            if (num_tokens, width) not in costs.target_projection:
+                                hidden, _ = self.spec_agent.update_main_model_outputs(output, warmup_inputs)
+                                self.get_logits(hidden)
+                                costs.target_projection[num_tokens, width] = profile_forward(
+                                    partial(self.get_logits, hidden))
+                                del hidden
+                        del output
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -1396,9 +1402,16 @@ class BaseModelAgent:
             )
 
         verification_policy = getattr(self, 'verification_policy', None)
-        measure_step = (speculative_k is not None and self.need_output and inputs.is_decoding and not inputs.is_dummy
-                        and not getattr(extra_inputs, 'mixed_draft_lengths', False)
-                        and extra_inputs.output_draft_token_ids.size(1) == speculative_k)
+        # This is also the execution gate below. A wider retained draft
+        # (including a new prefill) can supply an exact full-window timing.
+        mixed = getattr(extra_inputs, 'mixed_draft_lengths', False)
+        uniform = (speculative_full_window and speculative_k is not None
+                   and (not mixed or 0 < speculative_k <= extra_inputs.common_draft_length))
+        measure_step = False
+        if speculative_k is not None and self.need_output and inputs.is_decoding and not inputs.is_dummy:
+            available = extra_inputs.output_draft_token_ids.size(1)
+            measure_step = (available >= speculative_k if uniform else
+                            not mixed and available == speculative_k)
         timer = _DecodeStepTimer() if measure_step else None
         dp_verification = None
         groups = lengths = fit_features = None
@@ -1412,9 +1425,6 @@ class BaseModelAgent:
         # All TP ranks know the minimum valid prefix from the merge shapes.
         # A new prefill may carry more drafts than ongoing decodes. If every
         # row covers K, no padding, confidence copy or broadcast is needed.
-        uniform = (speculative_full_window and speculative_k is not None
-                   and (not getattr(extra_inputs, 'mixed_draft_lengths', False)
-                        or 0 < speculative_k <= extra_inputs.common_draft_length))
         if (dp_verification is None and inputs.is_decoding and not inputs.is_dummy and not uniform
                 and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)):
             limit = None

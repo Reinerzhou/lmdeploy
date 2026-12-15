@@ -201,7 +201,10 @@ def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, avai
         fallback = proposals.mixed_draft_lengths and not 0 < requested <= proposals.common_draft_length
         assert agent._verification_lengths.called == fallback
         assert (outputs[0].verified_lengths is not None) == fallback
-    measured = available == requested and not proposals.mixed_draft_lengths
+    if mode == 'classic':
+        measured = available == requested
+    else:
+        measured = not fallback and available >= requested
     assert timer.called == measured
     assert outputs[0].spec_decode_ms is (timer.return_value if measured else None)
 
@@ -366,3 +369,44 @@ def test_online_missing_feedback_never_fabricates_samples():
     assert set(choices[:16 * len(policy.candidates)]) == set(policy.candidates)
     assert set(choices[150:]) == set(policy.candidates)
     assert not any(s.observations for s in policy.samples[1].values())
+
+
+@pytest.mark.parametrize('method,adaptive', [('dspark', False), ('dspark', True), ('qwen3_5_mtp', True)])
+def test_prefill_only_reads_the_decode_budget(method, adaptive):
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    policy = maker.auto_speculation = AutoSpeculativePolicy(3)
+    for k in policy.candidates:
+        for _ in range(2):
+            assert policy.select(1) == k
+            policy.observe(torch.ones(1, k + 1), None, 1.)
+    maker.config = SimpleNamespace(enable_decode_checkpoints=False)
+    maker.scheduler = Mock()
+    spec = SimpleNamespace(method=method, enable_adaptive_verification=adaptive, num_speculative_tokens=3)
+    maker.executor = SimpleNamespace(forward_async=AsyncMock(), specdecode_config=spec)
+    maker.do_prefill = lambda: True
+    inputs = Mock(is_decoding=False, is_dummy=False, is_chunk=True, is_last_chunk=False)
+    maker._make_forward_inputs = lambda *_: dict(running=[SimpleNamespace(pd_prompt_tokens=None)], inputs=inputs,
+                                                  delta=None, cache_inputs=None)
+    before = policy._dispatches.copy()
+    for _ in range(16):
+        packet, _ = asyncio.run(maker.send_next_inputs())
+        assert 'speculative_k' not in packet
+    inputs.is_last_chunk = True
+    packet, _ = asyncio.run(maker.send_next_inputs())
+    assert packet['speculative_k'] == 3
+    assert policy._dispatches == before
+    assert policy.samples[1][3].unanswered == policy.samples[1][3].retry_at == 0
+    assert policy.select(1) == 3
+
+
+def test_unanswered_profile_refills_drafts_without_promoting_a_probe():
+    policy = AutoSpeculativePolicy(8, [(128, 3)])
+    for _ in range(16):
+        assert policy.select_step(128) == (3, True)
+    assert policy.select_step(128) == (8, True)
+    policy.observe(torch.ones(128, 9), None, .01, proposal_k=8)
+    trial = policy.trials[128]
+    assert trial.block.observations == 0 and trial.probe is None
+    assert policy.select_step(128) == (3, True)
+    policy.observe(torch.ones(128, 4), None, 1., proposal_k=3)
+    assert trial.unanswered == 0 and trial.block.observations == 1

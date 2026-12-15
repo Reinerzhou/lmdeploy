@@ -39,9 +39,31 @@ class ForwardCosts:
     projection: dict = field(default_factory=dict)
     use_graphs: bool = False
     target_all_fit: dict = field(default_factory=dict)
+    target_projection: dict = field(default_factory=dict)
     kpool_limit: int = 0
 
     _tables: dict = field(default_factory=dict, init=False, repr=False)
+    _queries: dict = field(default_factory=dict, init=False, repr=False)
+
+    def dspark_query_times(self, batch, capacity, anchor_extra):
+        """DP query costs by proposal length, before the global batch and
+        proposal are known."""
+        key = (batch, capacity, anchor_extra, self.use_graphs)
+        if key not in self._queries:
+            # Widths not warmed by Auto K cannot be selected. Keep a fixed
+            # vector size across ranks, including prefill and dummy ranks.
+            eager = [0] + [-1] * capacity
+            replay = eager.copy()
+            for k in range(1, capacity + 1):
+                width = k + anchor_extra
+                points = sorted((b, t) for (b, w), t in self.draft.items() if w == width)
+                if points:
+                    rows, times = zip(*points)
+                    eager[k] = round(np.interp(batch, rows, times) * 1e6)
+                    idx = min(np.searchsorted(rows, batch), len(rows) - 1)
+                    replay[k] = round(times[idx] * 1e6)
+            self._queries[key] = eager + replay if self.use_graphs else eager
+        return self._queries[key]
 
     def all_fit_width(self, inputs):
         """Largest TP query width that replays the short-context graph."""
@@ -88,14 +110,17 @@ class ForwardCosts:
         for k in range(capacity + 1):
             table = self.target_all_fit if k + 1 <= all_fit_width else self.target
             target = curve(table, k + 1, replay=True)
+            if self.target_projection:
+                target = target + curve(self.target_projection, k + 1)
             if method == 'dspark':
                 draft = curve(self.context, k + 1)
                 if next_k:
                     draft = draft + curve(self.draft, next_k + anchor_extra, replay=True)
             else:
-                draft = curve(self.draft, k + 1)
+                draft = curve(self.draft, k + 1, replay=True)
                 if next_k:
-                    draft = draft + (next_k - 1) * curve(self.draft, 1) + next_k * curve(self.projection, 1)
+                    draft = draft + (next_k - 1) * curve(self.draft, 1, replay=True)
+                    draft = draft + next_k * curve(self.projection, 1)
             result[k, 1:] = target + draft
         return result
 
@@ -208,6 +233,7 @@ class DistributedVerification:
     limit: int
     expected: list[int]
     latency: list[int]
+    query_times: list[int]
     verified: int = 0
     fit_features: np.ndarray | None = None
     kpool_limit: int = 0
@@ -226,9 +252,11 @@ class DistributedVerification:
             modes.append((True, 0))
             if costs.kpool_limit:
                 modes.append((True, capacity + 1))
+        anchor = int(not config.dspark.sample_from_anchor)
+        queries = costs.dspark_query_times(inputs.seq_length.numel(), capacity, anchor)
         if not inputs.is_decoding or inputs.is_dummy:
             zeros = [0] * (capacity + 1)
-            return cls(extra, proposal, capacity, zeros, zeros * len(modes), kpool_limit=costs.kpool_limit)
+            return cls(extra, proposal, capacity, zeros, zeros * len(modes), queries, kpool_limit=costs.kpool_limit)
         batch, width = extra.output_draft_token_ids.shape
         available = width
         if extra.mixed_draft_lengths:
@@ -244,15 +272,16 @@ class DistributedVerification:
                 fit_features = probs
                 probs = policy.probabilities(probs)
             expected[1:available + 1] = np.cumprod(probs, axis=1).sum(axis=0)
-        anchor = int(not config.dspark.sample_from_anchor)
-        times = [costs.group_costs(batch, capacity, proposal, 'dspark', anchor,
+        # Target and context use local decode rows. The shared block
+        # query is charged separately after resolving the global plan.
+        times = [costs.group_costs(batch, capacity, 0, 'dspark', anchor,
                                    graph=graph, all_fit_width=width)[:, batch] for graph, width in modes]
         latency = np.maximum(1, np.rint(np.concatenate(times) * 1e6)).astype(int).tolist()
         return cls(extra, proposal, available, np.rint(expected.cumsum() * 1e6).astype(int).tolist(),
-                   latency, fit_features=fit_features, kpool_limit=costs.kpool_limit)
+                   latency, queries, fit_features=fit_features, kpool_limit=costs.kpool_limit)
 
     def values(self):
-        return [self.proposal, self.limit, *self.expected, *self.latency]
+        return [self.proposal, self.limit, *self.expected, *self.latency, *self.query_times]
 
     def resolve(self, inputs, meta, gathered):
         """Update token counts before building DP metadata and graph
@@ -270,14 +299,21 @@ class DistributedVerification:
             expected = votes[real_decode, 2:2 + end].sum(axis=0)
             size = len(self.expected)
             start = 2 + size
-            if len(self.latency) > size and decoding.all():
+            graph = len(self.latency) > size and decoding.all()
+            if graph:
                 start += size
                 # DP graph replay uses the gathered, unsliced KV upper
                 # bound on every rank, including idle workers.
                 bounds = getattr(meta, 'max_kv_seqlen', None)
                 if self.kpool_limit and bounds is not None and 0 < int(bounds.max()) <= self.kpool_limit:
                     start += size
-            self.verified = int(np.argmax(expected / votes[leader, start:start + end]))
+            # prepare_query pads to max(all batches), even during mixed
+            # prefill/decode. Use the same rank's timings on every peer.
+            query_start = 2 + size + len(self.latency) + (size if graph else 0)
+            query = votes[batches.argmax(), query_start + self.proposal]
+            if query < 0:
+                raise RuntimeError(f'Missing DSpark warmup for proposal length {self.proposal}.')
+            self.verified = int(np.argmax(expected / (votes[leader, start:start + end] + query)))
         self.extra = self.extra.clone(draft_length=self.proposal)
         if inputs.is_decoding:
             from .verification import select_verification_inputs
