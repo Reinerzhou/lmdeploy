@@ -166,8 +166,18 @@ def test_merge_retains_each_rows_confidence_and_length_through_reordering():
     merged = extra([[1, 2]]).merge(extra([[], []])).merge(extra([[3, 4, 5]]))
     kept = merged.update(SimpleNamespace(indices=torch.tensor([3, 1, 0])))
     assert kept.mixed_draft_lengths
+    assert kept.common_draft_length == 0
     assert kept.output_draft_token_ids.tolist() == [[3, 4, 5], [-1, -1, -1], [1, 2, -1]]
     torch.testing.assert_close(kept.draft_features, kept.output_draft_token_ids.clamp_min(0).float() / 10)
+
+    # Reindexing may discard the shortest row. A conservative bound is safe
+    # even across further merges, without reading any device token values.
+    merged = extra([[1, 2]]).merge(extra([[3, 4, 5]]))
+    kept = merged.select_rows(torch.tensor([1])).merge(extra([[6, 7, 8, 9]]))
+    assert kept.mixed_draft_lengths and kept.common_draft_length == 2
+    assert kept.clone().merge(extra([[1]])).common_draft_length == 1
+    assert extra([[1, 2, 3]]).merge(kept).common_draft_length == 2
+    assert (kept.output_draft_token_ids[:, :kept.common_draft_length] >= 0).all()
 
 
 @pytest.mark.parametrize('head_type', ['vanilla', 'gated', 'rnn'])

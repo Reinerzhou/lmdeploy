@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 from math import isfinite
 
+import numpy as np
 import torch
 
 
@@ -160,6 +161,20 @@ class _ProfileTrial:
             self.confirming = True
 
 
+def _committed_tokens(tokens: torch.Tensor, stop_pos: torch.Tensor | None) -> int:
+    """Count completed CPU output tokens, including the stop token itself."""
+    valid = tokens.numpy() >= 0
+    # Most steps have no stop. Avoid allocating and reducing per-row counts
+    # on the scheduler thread until a sequence actually finishes.
+    if stop_pos is not None:
+        stops = stop_pos.numpy()
+        if (stops >= 0).any():
+            lengths = np.count_nonzero(valid, axis=1)
+            limits = np.where(stops >= 0, stops + 1, valid.shape[1])
+            return int(np.minimum(lengths, limits).sum())
+    return int(np.count_nonzero(valid))
+
+
 class AutoSpeculativePolicy:
     """Compare committed tokens per millisecond at a similar active batch
     size."""
@@ -216,17 +231,15 @@ class AutoSpeculativePolicy:
             return
         batch_size, width = tokens.shape
         k = width - 1 if proposal_k is None else proposal_k
-        committed = (tokens >= 0).sum(dim=1)
-        if stop_pos is not None:
-            committed = torch.where(stop_pos >= 0, torch.minimum(committed, stop_pos + 1), committed)
+        committed = _committed_tokens(tokens, stop_pos)
         bucket = self._bucket(batch_size)
         if self.profile:
-            self.trials[bucket].observe((k, not adaptive), committed.sum().item() / batch_size, milliseconds)
+            self.trials[bucket].observe((k, not adaptive), committed / batch_size, milliseconds)
             return
         widths = self.samples[bucket]
         sample = widths[k]
         weight = 1.0 if sample.observations == 0 else 0.25
-        sample.tokens += weight * (committed.sum().item() - sample.tokens)
+        sample.tokens += weight * (committed - sample.tokens)
         sample.milliseconds += weight * (milliseconds - sample.milliseconds)
         sample.observations += 1
         sample.last_step = sum(item.observations for item in widths.values())

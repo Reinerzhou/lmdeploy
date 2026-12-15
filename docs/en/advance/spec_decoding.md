@@ -222,8 +222,8 @@ The nearest point initializes each active decode bucket. The scheduler groups 64
 16 blocks of four. It tests widths in descending order, trying the other verification mode at the current K.
 Two consecutive challenger blocks must each beat the fourth-fastest baseline block and improve overall
 committed tokens per row per millisecond by more than 3%. A trial lasts at most 16 dispatches in its bucket.
-Uniform drafts can use full verification without synchronizing
-per-row length decisions. Mixed drafts always use adaptive verification. Omitting the profile retains online
+Full verification skips per-row synchronization for uniform drafts and for mixed drafts when every
+row covers the selected K. Shorter or unknown mixed prefixes still use adaptive verification. Omitting the profile retains online
 exploration and per-step adaptive verification.
 
 TP can run separate CUDA graphs for groups of requests with different

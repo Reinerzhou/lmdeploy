@@ -1399,11 +1399,12 @@ class BaseModelAgent:
         elif speculative_k is not None:
             extra_inputs = extra_inputs.clone(draft_length=speculative_k)
             limit = speculative_k
-        # All TP ranks receive the same decision. A uniform window needs no
-        # confidence D2H copy or length broadcast. Mixed rows contain padding
-        # and must still go through the per-request validity checks.
+        # All TP ranks know the minimum valid prefix from the merge shapes.
+        # A new prefill may carry more drafts than ongoing decodes. If every
+        # row covers K, no padding, confidence copy or broadcast is needed.
         uniform = (speculative_full_window and speculative_k is not None
-                   and not getattr(extra_inputs, 'mixed_draft_lengths', False))
+                   and (not getattr(extra_inputs, 'mixed_draft_lengths', False)
+                        or 0 < speculative_k <= extra_inputs.common_draft_length))
         if (dp_verification is None and inputs.is_decoding and not inputs.is_dummy and not uniform
                 and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)):
             limit = None

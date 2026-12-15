@@ -14,7 +14,23 @@ from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs, _DecodeStepTimer
 from lmdeploy.pytorch.messages import MessageStatus
-from lmdeploy.pytorch.spec_decode.verification import AutoSpeculativePolicy, verification_query_lengths
+from lmdeploy.pytorch.spec_decode.verification import (
+    AutoSpeculativePolicy,
+    _committed_tokens,
+    verification_query_lengths,
+)
+
+
+@pytest.mark.parametrize('batch,width', [(1, 1), (1, 9), (32, 9), (64, 4), (128, 6)])
+def test_count_committed_tokens_with_padding_and_stops(batch, width):
+    generator = torch.Generator().manual_seed(7)
+    # Include strided CPU views and rows with fewer valid tokens than the stop index.
+    tokens = torch.randint(-1, 2, (batch, width * 2), generator=generator)[:, ::2]
+    lengths = (tokens >= 0).sum(1)
+    for stops in (None, torch.full((batch,), -1), torch.zeros(batch, dtype=torch.long),
+                  torch.randint(-1, width, (batch,), generator=generator)):
+        expected = lengths if stops is None else torch.where(stops < 0, lengths, torch.minimum(lengths, stops + 1))
+        assert _committed_tokens(tokens, stops) == int(expected.sum())
 
 
 def test_auto_k_config():
@@ -138,7 +154,7 @@ def test_timing_crosses_worker_output_as_milliseconds(monkeypatch):
 
 
 @pytest.mark.parametrize('available,requested', [(0, 0), (1, 3), (3, 1), (3, 3)])
-@pytest.mark.parametrize('mode', ['classic', 'full', 'mixed'])
+@pytest.mark.parametrize('mode', ['classic', 'full', 'mixed', 'merged'])
 def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, available, requested, mode):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecModelAgentStrategy
@@ -154,7 +170,9 @@ def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, avai
     proposals = ARSpecExtraInputs(output_draft_token_ids=torch.zeros(1, available, dtype=torch.long))
     if mode != 'classic':
         agent.adaptive = Mock()
-        proposals.mixed_draft_lengths = mode == 'mixed'
+        proposals.mixed_draft_lengths = mode in ('mixed', 'merged')
+        if mode == 'merged':
+            proposals.common_draft_length = min(available, 1)
         agent._verification_lengths = Mock(return_value=(np.array([min(available, requested)]), None))
     agent._get_inputs_from_delta = Mock(return_value=(model_inputs, proposals, Mock(), Mock()))
     dist_context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
@@ -180,9 +198,10 @@ def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, avai
     asyncio.run(agent._async_step(None, delta=Mock(), speculative_k=requested,
                                   speculative_full_window=mode != 'classic'))
     if mode != 'classic':
-        assert agent._verification_lengths.called == (mode == 'mixed')
-        assert (outputs[0].verified_lengths is not None) == (mode == 'mixed')
-    measured = available == requested and mode != 'mixed'
+        fallback = proposals.mixed_draft_lengths and not 0 < requested <= proposals.common_draft_length
+        assert agent._verification_lengths.called == fallback
+        assert (outputs[0].verified_lengths is not None) == fallback
+    measured = available == requested and not proposals.mixed_draft_lengths
     assert timer.called == measured
     assert outputs[0].spec_decode_ms is (timer.return_value if measured else None)
 

@@ -44,6 +44,9 @@ class ARSpecExtraInputs(ExtraInputs):
     preserve_drafts: bool = False
     mixed_draft_lengths: bool = False
     draft_features: torch.Tensor | None = None
+    # A lower bound on valid columns after merging different widths. Zero
+    # is conservative for mixed inputs with no known padding boundary.
+    common_draft_length: int = 0
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -80,14 +83,23 @@ class ARSpecExtraInputs(ExtraInputs):
         if self.preserve_drafts:
             width = max(left.size(1), right.size(1))
 
+            def valid_prefix(extra):
+                columns = extra.output_draft_token_ids.size(1)
+                return min(extra.common_draft_length, columns) if extra.mixed_draft_lengths else columns
+
             def merge_rows(a, b, fill):
-                return torch.cat([torch.nn.functional.pad(x, (0, width - x.size(1)), value=fill) for x in (a, b)])
+                def pad(x):
+                    missing = width - x.size(1)
+                    return torch.nn.functional.pad(x, (0, missing), value=fill) if missing else x
+
+                return torch.cat([pad(a), pad(b)])
 
             return ARSpecExtraInputs(
                 output_draft_token_ids=merge_rows(left, right, -1),
                 draft_features=(merge_rows(self.draft_features, other.draft_features, 0)
                                 if self.draft_features is not None else None),
                 preserve_drafts=True,
+                common_draft_length=min(valid_prefix(self), valid_prefix(other)),
                 mixed_draft_lengths=(self.mixed_draft_lengths or other.mixed_draft_lengths
                                      or left.size(1) != right.size(1)),
                 num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]))
@@ -109,6 +121,7 @@ class ARSpecExtraInputs(ExtraInputs):
         output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None
         features = self.draft_features[indices] if self.draft_features is not None else None
         return ARSpecExtraInputs(preserve_drafts=self.preserve_drafts, mixed_draft_lengths=self.mixed_draft_lengths,
+                                 common_draft_length=self.common_draft_length,
                                  draft_features=features,
                                  output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
