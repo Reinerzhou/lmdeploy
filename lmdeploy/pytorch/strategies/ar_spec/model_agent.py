@@ -74,12 +74,24 @@ class ARSpecExtraInputs(ExtraInputs):
 
     def merge(self, other: 'ARSpecExtraInputs'):
         """Merge extra inputs."""
+        left, right = self.output_draft_token_ids, other.output_draft_token_ids
+        # Reindexing can remove every old row while retaining its tensor
+        # width. Only a nonempty batch can constrain the valid prefix.
+        if left.size(0) == 0 or right.size(0) == 0:
+            live = other if left.size(0) == 0 else self
+            common = (live.common_draft_length if live.mixed_draft_lengths
+                      else live.output_draft_token_ids.size(1))
+            return ARSpecExtraInputs(output_draft_token_ids=live.output_draft_token_ids,
+                                     num_rejected_tokens=live.num_rejected_tokens,
+                                     proposal=live.proposal, draft_features=live.draft_features,
+                                     preserve_drafts=live.preserve_drafts,
+                                     mixed_draft_lengths=live.mixed_draft_lengths,
+                                     common_draft_length=common)
         if (self.proposal is None) != (other.proposal is None):
             raise RuntimeError('Cannot merge DFlash2 proposal state with missing q.')
         proposal = self.proposal.merge(other.proposal) if self.proposal is not None else None
         # Requests can arrive with different proposal widths. The next
         # uniform verification may consume only candidates common to all rows.
-        left, right = self.output_draft_token_ids, other.output_draft_token_ids
         if self.preserve_drafts:
             width = max(left.size(1), right.size(1))
 

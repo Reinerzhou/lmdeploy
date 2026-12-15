@@ -338,3 +338,32 @@ def test_mixed_budget_preserves_group_sizes_across_blocks():
     costs = (1 + np.arange(width + 1)[:, None] * .5) * np.arange(batch + 1)
     lengths = AdaptiveVerification(width).select(probs, np.full(batch, width), costs)
     np.testing.assert_array_equal(lengths, np.where(np.arange(batch) < 300, width, 0))
+
+
+@pytest.mark.parametrize('preserve', [True, False])
+@pytest.mark.parametrize('empty_first', [True, False])
+@pytest.mark.parametrize('old_width', [0, 8])
+def test_empty_history_does_not_change_live_drafts(preserve, empty_first, old_width):
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    def extra(width):
+        ids = torch.arange(width).unsqueeze(0)
+        return ARSpecExtraInputs(output_draft_token_ids=ids, num_rejected_tokens=torch.tensor([1]),
+                                 draft_features=ids.float() if preserve else None, preserve_drafts=preserve)
+
+    empty = extra(old_width).select_rows(torch.empty(0, dtype=torch.long))
+    live = extra(3)
+    result = empty.merge(live) if empty_first else live.merge(empty)
+    torch.testing.assert_close(result.output_draft_token_ids, live.output_draft_token_ids)
+    torch.testing.assert_close(result.num_rejected_tokens, live.num_rejected_tokens)
+    assert not result.mixed_draft_lengths
+    if preserve:
+        assert result.common_draft_length == 3
+        torch.testing.assert_close(result.draft_features, live.draft_features)
+        mixed = live.merge(extra(0))
+        assert mixed.mixed_draft_lengths and mixed.common_draft_length == 0
+        retained = empty.merge(mixed)
+        assert retained.mixed_draft_lengths and retained.common_draft_length == 0
+        torch.testing.assert_close(retained.output_draft_token_ids, mixed.output_draft_token_ids)
+    else:
+        assert live.merge(extra(0)).output_draft_token_ids.shape == (2, 0)
