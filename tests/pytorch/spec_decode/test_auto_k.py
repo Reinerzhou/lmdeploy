@@ -334,3 +334,35 @@ def test_profile_aborts_unmeasurable_probe_and_discards_late_result():
         assert policy.select_step(1) == (3, True)
         policy.observe(torch.ones(1, 4), None, 1., proposal_k=3)
     assert policy.select_step(1) == (3, False)
+
+
+@pytest.mark.parametrize('capacity', [3, 8])
+def test_online_exploration_recovers_from_continuous_merges(capacity):
+    policy = AutoSpeculativePolicy(capacity)
+    previous = policy.candidates[0]
+    chosen = []
+    for _ in range(200):
+        # Three retained rows have the previous width. A new row always
+        # arrives with a full draft. Only a matching uniform step is timed.
+        k = policy.select(4)
+        chosen.append(k)
+        if previous == k == capacity:
+            policy.observe(torch.ones(4, k + 1), None, 1., proposal_k=k)
+        previous = k
+    assert set(chosen) == set(policy.candidates)
+    assert policy.samples[4][capacity].observations >= 2
+    assert all(s.observations == 0 for k, s in policy.samples[4].items() if k != capacity)
+    assert policy.select(8) == policy.candidates[0]
+    # Once the burst subsides, unmeasured widths should still be retried.
+    for _ in range(500):
+        k = policy.select(4)
+        policy.observe(torch.ones(4, k + 1), None, 1., proposal_k=k)
+    assert all(s.observations >= 2 for s in policy.samples[4].values())
+
+
+def test_online_missing_feedback_never_fabricates_samples():
+    policy = AutoSpeculativePolicy(8)
+    choices = [policy.select(1) for _ in range(300)]
+    assert set(choices[:16 * len(policy.candidates)]) == set(policy.candidates)
+    assert set(choices[150:]) == set(policy.candidates)
+    assert not any(s.observations for s in policy.samples[1].values())

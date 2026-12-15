@@ -84,6 +84,8 @@ class _WidthSample:
     last_step: int = 0
     tokens: float = 0.0
     milliseconds: float = 0.0
+    unanswered: int = 0
+    retry_at: int = 0
 
 
 def profiled_draft_lengths(capacity, profile):
@@ -184,6 +186,7 @@ class AutoSpeculativePolicy:
         self.trials: dict[int, _ProfileTrial] = {}
         self.candidates = (profiled_draft_lengths(capacity, profile) if profile else auto_k_candidates(capacity))
         self.samples: dict[int, dict[int, _WidthSample]] = {}
+        self._dispatches: dict[int, int] = {}
 
     @staticmethod
     def _bucket(batch_size: int) -> int:
@@ -212,16 +215,28 @@ class AutoSpeculativePolicy:
         if batch_size not in self.samples:
             self.samples[batch_size] = {k: _WidthSample() for k in self.candidates}
         widths = self.samples[batch_size]
-        for k, sample in widths.items():
-            if sample.observations < 2:
-                return k
-        # Retry alternatives under changing prompt mix. Keep selecting the probe
-        # until a completed step actually measured its draft AND verification K.
-        step = sum(sample.observations for sample in widths.values())
-        oldest = min(widths, key=lambda k: widths[k].last_step)
-        if step - widths[oldest].last_step >= 32 * len(widths):
-            return oldest
-        return max(widths, key=lambda k: widths[k].tokens / widths[k].milliseconds)
+        # Continuous merges can make a particular width impossible to time.
+        # Bound its trial in dispatches, independently of valid observations.
+        step = self._dispatches.get(batch_size, 0) + 1
+        self._dispatches[batch_size] = step
+        interval = 32 * len(widths)
+        ready = [k for k, sample in widths.items() if sample.retry_at <= step]
+        if not ready:
+            # No timings from an entire pass. Retry in the same order.
+            ready = [min(widths, key=lambda k: widths[k].retry_at)]
+        for k in ready:
+            if widths[k].observations < 2:
+                break
+        else:
+            k = min(ready, key=lambda k: widths[k].last_step)
+            if step - widths[k].last_step <= interval:
+                k = max(ready, key=lambda k: widths[k].tokens / widths[k].milliseconds)
+        sample = widths[k]
+        sample.unanswered += 1
+        if sample.unanswered >= 16:
+            sample.unanswered = 0
+            sample.retry_at = step + interval
+        return k
 
     def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float,
                 proposal_k: int | None = None, *, adaptive: bool = False):
@@ -242,7 +257,8 @@ class AutoSpeculativePolicy:
         sample.tokens += weight * (committed - sample.tokens)
         sample.milliseconds += weight * (milliseconds - sample.milliseconds)
         sample.observations += 1
-        sample.last_step = sum(item.observations for item in widths.values())
+        sample.last_step = self._dispatches[bucket]
+        sample.unanswered = sample.retry_at = 0
 
 
 def verification_query_lengths(verify_policy, draft_policy, default_width, *, auto_k=False, adaptive=False):
