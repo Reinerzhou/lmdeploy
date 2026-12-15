@@ -41,10 +41,10 @@ def build_specdecode_config(target_model,
         if profile is not None and (dist_config.dp != 1 or dist_config.ep != 1):
             raise ValueError('auto_k_profile requires DP=EP=1.')
         schedule = speculative_config.num_speculative_tokens_per_batch_size
-        if (schedule is not None
-                or speculative_config.enable_adaptive_verification or speculative_config.auto_k
-                or speculative_config.verification_batch_sizes is not None
-                or speculative_config.draft_batch_sizes is not None):
+        dynamic = (schedule is not None or speculative_config.enable_adaptive_verification
+                   or speculative_config.auto_k or speculative_config.verification_batch_sizes is not None
+                   or speculative_config.draft_batch_sizes is not None)
+        if dynamic:
             # A block proposer can use a single synchronized query across EP ranks.
             distributed_dspark = (speculative_config.method == 'dspark' and dist_config.dp == dist_config.ep
                                    and dist_config.dp > 1 and dist_config.attn_tp == 1
@@ -94,15 +94,16 @@ def build_specdecode_config(target_model,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
         )
-        specdecode_config.num_speculative_tokens_per_batch_size = schedule
-        specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
-        if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
-            specdecode_config.model_config.hf_config.adaptive_verification = True
-            specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
-        specdecode_config.auto_k = speculative_config.auto_k
-        specdecode_config.auto_k_profile = profile
-        specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
-        specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes
+        if dynamic:
+            specdecode_config.num_speculative_tokens_per_batch_size = schedule
+            specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
+            if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
+                specdecode_config.model_config.hf_config.adaptive_verification = True
+                specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
+            specdecode_config.auto_k = speculative_config.auto_k
+            specdecode_config.auto_k_profile = profile
+            specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
+            specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
         if dist_config.dp > 1 or dist_config.ep > 1:
             if engine_config.enable_microbatch:

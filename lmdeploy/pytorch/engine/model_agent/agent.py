@@ -1425,8 +1425,9 @@ class BaseModelAgent:
         # All TP ranks know the minimum valid prefix from the merge shapes.
         # A new prefill may carry more drafts than ongoing decodes. If every
         # row covers K, no padding, confidence copy or broadcast is needed.
-        if (dp_verification is None and inputs.is_decoding and not inputs.is_dummy and not uniform
-                and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)):
+        if (dp_verification is None and not uniform
+                and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)
+                and not inputs.is_dummy and inputs.is_decoding):
             limit = None
             batch = inputs.seq_length.numel()
             next_k = (speculative_k if speculative_k is not None else
@@ -1438,9 +1439,9 @@ class BaseModelAgent:
                 limit = int(distinct[0])
             else:
                 groups = [(int(k), np.flatnonzero(lengths == k).tolist()) for k in distinct]
-        if inputs.is_decoding and verification_policy is not None:
+        if verification_policy is not None and inputs.is_decoding:
             limit = verification_policy.select(inputs.seq_length.numel())
-        if inputs.is_decoding and limit is not None:
+        if limit is not None and inputs.is_decoding:
             inputs, extra_inputs = select_verification_inputs(inputs, extra_inputs, limit)
             logger.debug('Speculative verification: batch=%d verify_K=%d.',
                          inputs.seq_length.numel(), inputs.max_q_seqlen - 1)
