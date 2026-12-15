@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -137,7 +138,8 @@ def test_timing_crosses_worker_output_as_milliseconds(monkeypatch):
 
 
 @pytest.mark.parametrize('available,requested', [(0, 0), (1, 3), (3, 1), (3, 3)])
-def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, available, requested):
+@pytest.mark.parametrize('mode', ['classic', 'full', 'mixed'])
+def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, available, requested, mode):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecModelAgentStrategy
     from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
@@ -150,6 +152,10 @@ def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, avai
     model_inputs = make_dummy_inputs(1, 4, True, device='cpu')
     model_inputs.is_dummy = False
     proposals = ARSpecExtraInputs(output_draft_token_ids=torch.zeros(1, available, dtype=torch.long))
+    if mode != 'classic':
+        agent.adaptive = Mock()
+        proposals.mixed_draft_lengths = mode == 'mixed'
+        agent._verification_lengths = Mock(return_value=(np.array([min(available, requested)]), None))
     agent._get_inputs_from_delta = Mock(return_value=(model_inputs, proposals, Mock(), Mock()))
     dist_context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
     monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist_context))
@@ -171,9 +177,14 @@ def test_worker_profiles_only_matching_verify_and_draft_widths(monkeypatch, avai
     agent._step_postprocess_with_output = postprocess
     outputs = []
     agent._push_output = outputs.append
-    asyncio.run(agent._async_step(None, delta=Mock(), speculative_k=requested))
-    assert timer.called == (available == requested)
-    assert outputs[0].spec_decode_ms is (timer.return_value if available == requested else None)
+    asyncio.run(agent._async_step(None, delta=Mock(), speculative_k=requested,
+                                  speculative_full_window=mode != 'classic'))
+    if mode != 'classic':
+        assert agent._verification_lengths.called == (mode == 'mixed')
+        assert (outputs[0].verified_lengths is not None) == (mode == 'mixed')
+    measured = available == requested and mode != 'mixed'
+    assert timer.called == measured
+    assert outputs[0].spec_decode_ms is (timer.return_value if measured else None)
 
 
 def test_dspark_starts_with_three_and_reuses_nearby_batches():
@@ -186,3 +197,79 @@ def test_dspark_starts_with_three_and_reuses_nearby_batches():
         policy.observe(torch.zeros(batch, 2), None, 1.5, proposal_k=3)
     assert policy.select(63) == 5
     assert policy.select(32) == 3
+
+
+def test_profile_cli_and_dispatch():
+    parser = ArgumentParser()
+    ArgumentHelper.add_spec_group(parser)
+    args = ['--speculative-algorithm', 'dspark', '--speculative-num-draft-tokens', '8', '--speculative-auto-k',
+            '--enable-adaptive-verification', '--speculative-auto-k-profile', '[[1,8],[8,5],[64,3]]']
+    spec = get_speculative_config(parser.parse_args(args))
+    assert spec.auto_k_profile == [[1, 8], [8, 5], [64, 3]]
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.auto_speculation = AutoSpeculativePolicy(8, spec.auto_k_profile)
+    maker.config = SimpleNamespace(enable_decode_checkpoints=False)
+    maker.scheduler = Mock()
+    maker.do_prefill = lambda: False
+    maker.executor = SimpleNamespace(forward_async=AsyncMock(), specdecode_config=spec)
+    for batch, expected in [(1, 8), (8, 5), (62, 3), (128, 3)]:
+        maker._make_forward_inputs = lambda *_, n=batch: dict(running=[object()] * n, inputs=None, delta=Mock(),
+                                                              cache_inputs=None)
+        packet, _ = asyncio.run(maker.send_next_inputs())
+        assert packet['speculative_k'] == expected
+        assert packet['speculative_full_window']
+    for missing in ('--speculative-auto-k', '--enable-adaptive-verification'):
+        with pytest.raises(ValueError, match='requires'):
+            get_speculative_config(parser.parse_args([x for x in args if x != missing]))
+    with pytest.raises(ValueError, match='requires'):
+        get_speculative_config(parser.parse_args(args[-2:]))
+
+
+@pytest.mark.parametrize('profile', [[], [[1, 0]], [[2, 3], [2, 1]], [[1, 9]], [[1, True]], [[1, 3, 5]]])
+def test_invalid_auto_profile(profile):
+    with pytest.raises(ValueError):
+        SpeculativeConfig('dspark', num_speculative_tokens=8, auto_k=True, enable_adaptive_verification=True,
+                          auto_k_profile=profile)
+
+
+def test_profile_compares_adaptive_and_full_windows_and_ignores_delayed_samples():
+    policy = AutoSpeculativePolicy(8, [(1, 8), (32, 3)])
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.scheduler = Mock()
+    loop.inputs_maker = SimpleNamespace(auto_speculation=policy)
+    loop._make_infer_outputs = Mock()
+
+    def complete(k, adaptive, ms, n=32):
+        tokens = torch.ones(n, 3 if adaptive else k + 1)
+        out = BatchedOutputs(tokens, stopped=None, measured_proposal_k=k, spec_decode_ms=ms,
+                             verified_lengths=torch.full((n,), 2) if adaptive else None)
+        loop._finish_forward_output(out, [SimpleNamespace(status=MessageStatus.RUNNING)] * n, None, None)
+
+    for _ in range(64):
+        assert policy.select_step(32) == (3, True)
+        complete(3, False, 2)
+    assert policy.select_step(32) == (3, False)
+    complete(3, False, .01)
+    complete(3, True, float('nan'))
+    for _ in range(4):
+        assert policy.select_step(32) == (3, False)
+        complete(3, True, 1)
+    for _ in range(64):
+        assert policy.select_step(32) == (3, False)
+        complete(3, True, 1)
+    for _ in range(4):
+        assert policy.select_step(32) == (8, True)
+        complete(8, False, 2)
+    assert policy.select_step(32) == (8, True)
+    assert policy.select_step(1) == (8, True)
+
+
+def test_profile_hysteresis_normalizes_rows_and_respects_stops():
+    policy = AutoSpeculativePolicy(8, [(64, 8)])
+    for _ in range(64):
+        assert policy.select_step(57) == (8, True)
+        policy.observe(torch.ones(57, 9), torch.full((57,), 2), 1., proposal_k=8)
+    for _ in range(4):
+        assert policy.select_step(64) == (8, False)
+        policy.observe(torch.ones(64, 9), torch.full((64,), 2), .99, proposal_k=8, adaptive=True)
+    assert policy.select_step(64) == (8, True)

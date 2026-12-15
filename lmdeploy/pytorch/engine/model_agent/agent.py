@@ -1334,6 +1334,7 @@ class BaseModelAgent:
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
         speculative_k: int | None = None,
+        speculative_full_window: bool = False,
     ):
         """Asyc forward task."""
 
@@ -1398,7 +1399,12 @@ class BaseModelAgent:
         elif speculative_k is not None:
             extra_inputs = extra_inputs.clone(draft_length=speculative_k)
             limit = speculative_k
-        if (dp_verification is None and inputs.is_decoding and not inputs.is_dummy
+        # All TP ranks receive the same decision. A uniform window needs no
+        # confidence D2H copy or length broadcast. Mixed rows contain padding
+        # and must still go through the per-request validity checks.
+        uniform = (speculative_full_window and speculative_k is not None
+                   and not getattr(extra_inputs, 'mixed_draft_lengths', False))
+        if (dp_verification is None and inputs.is_decoding and not inputs.is_dummy and not uniform
                 and (getattr(self, 'dynamic_sd', False) or getattr(self, 'adaptive', None) is not None)):
             limit = None
             batch = inputs.seq_length.numel()

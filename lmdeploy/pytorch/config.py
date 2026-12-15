@@ -1005,6 +1005,7 @@ class SpecDecodeConfig:
     auto_k: bool = False
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
     enable_adaptive_verification: bool = False
+    auto_k_profile: list[tuple[int, int]] | None = None
 
     @classmethod
     def from_config(

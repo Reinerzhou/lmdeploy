@@ -146,6 +146,7 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     dp_prefill_period: int = 0
     auto_k_capacity: int | None = None
+    auto_k_profile: list[tuple[int, int]] | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -160,6 +161,7 @@ class InputsMakerConfig:
             kwargs['prefill_interval'] = prefill_interval
         return InputsMakerConfig(
             spec_decoding=engine.specdecode_config is not None,
+            auto_k_profile=getattr(engine.specdecode_config, 'auto_k_profile', None),
             auto_k_capacity=(engine.specdecode_config.num_speculative_tokens
                              if getattr(engine.specdecode_config, 'auto_k', False) else None),
             max_batches=cache_config.max_batches,
@@ -822,7 +824,7 @@ class InputsMakerAsync:
         self.config = config
         self.spec_decoding = config.spec_decoding
         if config.auto_k_capacity is not None:
-            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity)
+            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity, config.auto_k_profile)
         self.kernel_blocks_per_kv = config.block_size // config.kernel_block_size
         self.kernel_block_arange = torch.arange(self.kernel_blocks_per_kv, dtype=self.torch_int_dtype)
 
@@ -1727,7 +1729,10 @@ class InputsMakerAsync:
             if spec is not None and spec.method == 'dspark' and spec.enable_adaptive_verification:
                 forward_inputs['speculative_k'] = spec.num_speculative_tokens
             else:
-                forward_inputs['speculative_k'] = self.auto_speculation.select(len(next_running))
+                k, full = self.auto_speculation.select_step(len(next_running))
+                forward_inputs['speculative_k'] = k
+                if full:
+                    forward_inputs['speculative_full_window'] = True
         if (inputs is not None and not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk)
                 and any(seq.pd_prompt_tokens is not None for seq in next_running)):
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()

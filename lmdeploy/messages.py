@@ -994,6 +994,8 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
+        auto_k_profile: Optional measured [batch, K] points for DSpark Auto K
+            with adaptive verification on a single DP replica.
         auto_k: Learn a shared MTP or DSpark proposal and verification budget from decode throughput.
         num_speculative_tokens_per_batch_size: Dynamic SD proposal schedule as inclusive (start, end, K) ranges.
         enable_adaptive_verification: Choose each request's verification length from estimated acceptance and
@@ -1018,6 +1020,7 @@ class SpeculativeConfig:
     auto_k: bool = False
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
     enable_adaptive_verification: bool = False
+    auto_k_profile: list[tuple[int, int]] | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -1034,6 +1037,13 @@ class SpeculativeConfig:
             raise ValueError('auto_k and manual speculative batch schedules are mutually exclusive.')
         if self.auto_k and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1):
             raise ValueError('auto_k requires a positive integer num_speculative_tokens.')
+        if self.auto_k_profile is not None:
+            if self.method != 'dspark' or not self.auto_k or not self.enable_adaptive_verification:
+                raise ValueError('auto_k_profile requires dspark with Auto K and adaptive verification.')
+            from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
+            points = BatchVerificationPolicy(self.num_speculative_tokens, self.auto_k_profile)
+            if any(k == 0 for _, k in points.buckets):
+                raise ValueError('auto_k_profile requires positive measured draft lengths.')
         dynamic = self.num_speculative_tokens_per_batch_size is not None
         if (dynamic and (self.auto_k or has_schedule)) or (self.enable_adaptive_verification and has_schedule):
             raise ValueError('Use Dynamic SD and Adaptive Verification independently of the legacy batch policies.')

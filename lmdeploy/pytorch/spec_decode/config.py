@@ -37,6 +37,9 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
+        profile = getattr(speculative_config, 'auto_k_profile', None)
+        if profile is not None and (dist_config.dp != 1 or dist_config.ep != 1):
+            raise ValueError('auto_k_profile requires DP=EP=1.')
         schedule = speculative_config.num_speculative_tokens_per_batch_size
         if (schedule is not None
                 or speculative_config.enable_adaptive_verification or speculative_config.auto_k
@@ -97,6 +100,7 @@ def build_specdecode_config(target_model,
             specdecode_config.model_config.hf_config.adaptive_verification = True
             specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
         specdecode_config.auto_k = speculative_config.auto_k
+        specdecode_config.auto_k_profile = profile
         specdecode_config.draft_batch_sizes = speculative_config.draft_batch_sizes
         specdecode_config.verification_batch_sizes = speculative_config.verification_batch_sizes
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):

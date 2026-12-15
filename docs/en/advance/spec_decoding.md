@@ -216,6 +216,14 @@ warmup timings to decide how many of the previous proposals to verify.
 A zero-length verification still produces a target token. A zero-length
 proposal still writes committed context to the draft cache.
 
+For DSpark with DP=EP=1 you can optionally pass `--speculative-auto-k-profile '[[1,8],[32,5],[64,3]]'`.
+Replace these illustrative `[batch, K]` pairs with results measured on the same model, hardware and workload.
+The nearest point initializes each active decode bucket. After 64 valid samples, the scheduler tests another
+verification mode at the same K or another calibrated K for four samples. It switches when committed tokens
+per row per millisecond improve by more than 3%. Uniform drafts can use full verification without synchronizing
+per-row length decisions. Mixed drafts always use adaptive verification. Omitting the profile retains online
+exploration and per-step adaptive verification.
+
 TP can run separate CUDA graphs for groups of requests with different
 verification lengths. With attention TP=1 and DP=EP (e.g. DP8/EP8), the
 workers aggregate expected token counts in the DP metadata exchange and

@@ -188,6 +188,7 @@ class CLI:
             'num_speculative_tokens_per_batch_size',
             'enable_adaptive_verification',
             'speculative_auto_k',
+            'speculative_auto_k_profile',
         ]
         for key in to_remove:
             kwargs.pop(key)

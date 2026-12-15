@@ -1103,3 +1103,15 @@ def test_dynamic_graph_outputs_slice_live_requests_by_captured_width(sample_anch
         buffers = dict(hidden_states=torch.zeros(1, 4 * query_len, 2), draft_token_ids=ids)
         outputs = model.get_outputs_cudagraph(buffers, input_ids=torch.zeros(1, 2 * query_len))
         torch.testing.assert_close(outputs['draft_token_ids'], ids[:2])
+
+
+@pytest.mark.parametrize('anchor', [False, True])
+def test_profiled_dspark_captures_calibrated_widths_and_prefill_capacity(anchor):
+    config = SimpleNamespace(num_speculative_tokens=8, mask_token_id=7, target_layer_ids=(1,),
+                             auto_k=True, auto_k_profile=[[1, 7], [8, 6], [32, 7]], model_config=None,
+                             dspark=SimpleNamespace(draft_query_len=8 + int(not anchor), sample_from_anchor=anchor))
+    proposer = DSpark(config, device='cpu')
+    plan = proposer.get_warmup_plan(4, SimpleNamespace(hidden_size=4), [1, 4],
+                                    SimpleNamespace(block_size=8, max_prefill_token_num=32))
+    assert [(c.batch_size, c.max_q_seqlen) for c in plan.cases if c.is_decoding] == [
+        (b, k + int(not anchor)) for b in (1, 4) for k in (8, 7, 6)]

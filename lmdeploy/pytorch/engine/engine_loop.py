@@ -644,7 +644,8 @@ class EngineLoop:
             if getattr(out, 'measured_proposal_k', None) is None:
                 policy.observe(out.next_token_ids, out.stop_pos, out.spec_decode_ms)
             else:
-                policy.observe(out.next_token_ids, out.stop_pos, out.spec_decode_ms, proposal_k=out.measured_proposal_k)
+                policy.observe(out.next_token_ids, out.stop_pos, out.spec_decode_ms,
+                               proposal_k=out.measured_proposal_k, adaptive=out.verified_lengths is not None)
         step_outputs = self._make_infer_outputs(out, running=running, model_inputs=model_inputs, delta=delta)
         # _make_infer_outputs advances history; only then can soft reservations
         # be released.

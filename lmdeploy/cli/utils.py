@@ -102,6 +102,7 @@ def get_speculative_config(args):
             num_speculative_tokens_per_batch_size=getattr(args, 'num_speculative_tokens_per_batch_size', None),
             enable_adaptive_verification=getattr(args, 'enable_adaptive_verification', False),
             auto_k=getattr(args, 'speculative_auto_k', False),
+            auto_k_profile=getattr(args, 'speculative_auto_k_profile', None),
             draft_batch_sizes=getattr(args, 'speculative_draft_batch_sizes', None),
             verification_batch_sizes=getattr(args, 'speculative_verification_batch_sizes', None),
         )
@@ -109,6 +110,7 @@ def get_speculative_config(args):
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
     elif (getattr(args, 'num_speculative_tokens_per_batch_size', None) is not None
           or getattr(args, 'enable_adaptive_verification', False) or getattr(args, 'speculative_auto_k', False)
+          or getattr(args, 'speculative_auto_k_profile', None) is not None
           or getattr(args, 'speculative_verification_batch_sizes', None) is not None
           or getattr(args, 'speculative_draft_batch_sizes', None) is not None):
         raise ValueError('A speculative batch schedule requires --speculative-algorithm.')
@@ -936,6 +938,9 @@ class ArgumentHelper:
                                 help='Choose a verification prefix per request from acceptance and measured costs.')
         spec_group.add_argument('--speculative-auto-k', action='store_true',
                                 help='Learn MTP or DSpark draft and verification K from decode throughput.')
+        spec_group.add_argument('--speculative-auto-k-profile', type=json.loads,
+                                help='Warm-start DSpark Auto K and adaptive verification with measured '
+                                'JSON [[batch,K],...] points. Requires DP=EP=1.')
         spec_group.add_argument('--speculative-verification-batch-sizes', type=json.loads, default=None,
                                 help='MTP or DSpark target verification buckets as JSON [[batch_upper_bound,K],...]. '
                                 'The last K also applies above the final bound.')

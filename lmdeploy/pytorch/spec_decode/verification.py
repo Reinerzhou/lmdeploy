@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Batch-level proposal and verification budgets for speculative decoding."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
 
 import torch
@@ -85,12 +85,57 @@ class _WidthSample:
     milliseconds: float = 0.0
 
 
+def profiled_draft_lengths(capacity, profile):
+    """Capture only the measured winners and the initial prefill width."""
+    return tuple(sorted({capacity, *(k for _, k in profile)}, reverse=True))
+
+
+@dataclass
+class _ProfileTrial:
+    """Compare one alternative to the incumbent in a stable decode bucket.
+
+    A mode is (proposal K, full verification window). Sampling an adaptive prefix and verifying the full width have
+    different costs at the same K.
+    """
+    incumbent: tuple[int, bool]
+    alternatives: tuple[int, ...]
+    probe: tuple[int, bool] | None = None
+    cursor: int = 0
+    baseline: _WidthSample = field(default_factory=_WidthSample)
+    trial: _WidthSample = field(default_factory=_WidthSample)
+
+    def observe(self, mode, tokens_per_row, milliseconds):
+        # Ignore delayed work from the previous mode in a prefetched step.
+        if mode != (self.probe or self.incumbent):
+            return
+        sample = self.trial if self.probe else self.baseline
+        sample.tokens += tokens_per_row
+        sample.milliseconds += milliseconds
+        sample.observations += 1
+        if self.probe is None:
+            if sample.observations < 64:
+                return
+            current, full = self.incumbent
+            choices = [(current, not full)] + [(k, True) for k in self.alternatives if k != current]
+            self.probe = choices[self.cursor % len(choices)]
+            self.cursor += 1
+        elif sample.observations >= 4:
+            rate = self.trial.tokens / self.trial.milliseconds
+            if rate > 1.03 * self.baseline.tokens / self.baseline.milliseconds:
+                self.incumbent = self.probe
+            self.probe = None
+            self.baseline = _WidthSample()
+            self.trial = _WidthSample()
+
+
 class AutoSpeculativePolicy:
     """Compare committed tokens per millisecond at a similar active batch
     size."""
 
-    def __init__(self, capacity: int):
-        self.candidates = auto_k_candidates(capacity)
+    def __init__(self, capacity: int, profile: list[tuple[int, int]] | None = None):
+        self.profile = profile
+        self.trials: dict[int, _ProfileTrial] = {}
+        self.candidates = (profiled_draft_lengths(capacity, profile) if profile else auto_k_candidates(capacity))
         self.samples: dict[int, dict[int, _WidthSample]] = {}
 
     @staticmethod
@@ -99,7 +144,24 @@ class AutoSpeculativePolicy:
         # too few consecutive steps to collect a complete set of probes.
         return batch_size if batch_size <= 16 else (batch_size + 7) // 8 * 8
 
+    def select_step(self, batch_size: int) -> tuple[int, bool]:
+        """Return draft length and whether to verify the whole uniform
+        prefix."""
+        if not self.profile:
+            return self._select_online(batch_size), False
+        bucket = self._bucket(batch_size)
+        if bucket not in self.trials:
+            # Nearest calibration point in log space. Active decode rows
+            # approximate client concurrency only while the queue is full.
+            _, k = min(self.profile, key=lambda p: max(p[0] / bucket, bucket / p[0]))
+            self.trials[bucket] = _ProfileTrial((k, True), self.candidates)
+        state = self.trials[bucket]
+        return state.probe or state.incumbent
+
     def select(self, batch_size: int) -> int:
+        return self.select_step(batch_size)[0]
+
+    def _select_online(self, batch_size: int) -> int:
         batch_size = self._bucket(batch_size)
         if batch_size not in self.samples:
             self.samples[batch_size] = {k: _WidthSample() for k in self.candidates}
@@ -116,17 +178,22 @@ class AutoSpeculativePolicy:
         return max(widths, key=lambda k: widths[k].tokens / widths[k].milliseconds)
 
     def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float,
-                proposal_k: int | None = None):
+                proposal_k: int | None = None, *, adaptive: bool = False):
         """Consume completed CPU outputs; ignore truncated positions after a
         stop."""
         if milliseconds <= 0 or not isfinite(milliseconds):
             return
         batch_size, width = tokens.shape
-        widths = self.samples[self._bucket(batch_size)]
-        sample = widths[width - 1 if proposal_k is None else proposal_k]
+        k = width - 1 if proposal_k is None else proposal_k
         committed = (tokens >= 0).sum(dim=1)
         if stop_pos is not None:
             committed = torch.where(stop_pos >= 0, torch.minimum(committed, stop_pos + 1), committed)
+        bucket = self._bucket(batch_size)
+        if self.profile:
+            self.trials[bucket].observe((k, not adaptive), committed.sum().item() / batch_size, milliseconds)
+            return
+        widths = self.samples[bucket]
+        sample = widths[k]
         weight = 1.0 if sample.observations == 0 else 0.25
         sample.tokens += weight * (committed.sum().item() - sample.tokens)
         sample.milliseconds += weight * (milliseconds - sample.milliseconds)
