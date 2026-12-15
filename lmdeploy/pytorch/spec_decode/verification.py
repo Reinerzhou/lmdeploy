@@ -2,6 +2,7 @@
 """Batch-level proposal and verification budgets for speculative decoding."""
 from dataclasses import dataclass, field, replace
 from math import isfinite
+from statistics import median
 
 import numpy as np
 import torch
@@ -108,11 +109,16 @@ class _ProfileTrial:
     baseline: _WidthSample = field(default_factory=_WidthSample)
     rates: list[float] = field(default_factory=list)
     threshold: float = 0.
+    lower_bound: float = 0.
+    required_rate: float = 0.
     confirming: bool = False
     dispatches: int = 0
     unanswered: int = 0
+    fallback: tuple[int, bool] | None = None
+    losses: int = 0
+    skip_windows: int = 0
 
-    def _finish(self):
+    def _reset_samples(self):
         self.probe = None
         self.block = _WidthSample()
         self.baseline = _WidthSample()
@@ -121,12 +127,41 @@ class _ProfileTrial:
         self.dispatches = 0
         self.unanswered = 0
 
+    def _reject(self):
+        if self.fallback is not None:
+            self.incumbent = self.fallback
+            self.fallback = None
+        # Allow an initial resample at the usual cadence. Then wait for
+        # at most four baseline windows between unsuccessful probes.
+        self.losses = min(4, self.losses + 1)
+        self.skip_windows = self.losses - 1
+        self._reset_samples()
+
+    def _start_probe(self):
+        mean = self.baseline.tokens / self.baseline.milliseconds
+        # A significant change in the incumbent's rate invalidates the
+        # loss streak, even at the end of the last skipped window.
+        if self.losses and not self.lower_bound <= mean <= self.threshold:
+            self.losses = self.skip_windows = 0
+        if self.skip_windows:
+            self.skip_windows -= 1
+            self._reset_samples()
+            return
+        rates = sorted(self.rates)
+        self.lower_bound = min(.97 * mean, rates[3])
+        self.required_rate = 1.03 * mean
+        self.threshold = max(self.required_rate, rates[-4])
+        current, full = self.incumbent
+        k = self.alternatives[self.cursor % len(self.alternatives)]
+        self.probe = (k, not full if k == current else True)
+        self.cursor += 1
+
     def select(self) -> tuple[int, bool]:
         # Mixed or prefetched steps may never return an eligible timing.
         # Bound time spent on a challenger even if no observation arrives.
         if self.probe is not None:
             if self.dispatches >= 16:
-                self._finish()
+                self._reject()
             else:
                 self.dispatches += 1
         if self.probe is None:
@@ -135,9 +170,12 @@ class _ProfileTrial:
                 # measurable. Restart its baseline in full-window mode,
                 # dropping partial adaptive samples and keeping the cursor.
                 k, full = self.incumbent
-                if not full:
+                if self.fallback is not None:
+                    self._reject()
+                elif not full:
                     self.incumbent = (k, True)
-                    self._finish()
+                    self.losses = self.skip_windows = 0
+                    self._reset_samples()
                 self.unanswered = 0
                 return self.alternatives[0], True
             self.unanswered += 1
@@ -151,7 +189,14 @@ class _ProfileTrial:
         block.tokens += tokens_per_row
         block.milliseconds += milliseconds
         block.observations += 1
-        if block.observations < 4:
+        remaining = 4 - block.observations
+        if remaining:
+            if self.probe is not None:
+                # Even instantaneous steps accepting every draft can commit
+                # at most K drafts and one target token per row each.
+                max_tokens = block.tokens + remaining * (mode[0] + 1)
+                if max_tokens <= self.threshold * block.milliseconds:
+                    self._reject()
             return
         self.block = _WidthSample()
         rate = block.tokens / block.milliseconds
@@ -159,28 +204,31 @@ class _ProfileTrial:
             self.rates.append(rate)
             self.baseline.tokens += block.tokens
             self.baseline.milliseconds += block.milliseconds
-            if len(self.rates) < 16:
-                return
-            # A four-step sample can look fast just because acceptance varies.
-            # Compare like-sized blocks and require a second consecutive win.
-            mean = self.baseline.tokens / self.baseline.milliseconds
-            self.threshold = max(1.03 * mean, sorted(self.rates)[-4])
-            current, full = self.incumbent
-            k = self.alternatives[self.cursor % len(self.alternatives)]
-            self.probe = (k, not full if k == current else True)
-            self.cursor += 1
+            if self.fallback is not None and len(self.rates) == 4:
+                # A lucky streak can outlast two blocks. Recheck the new mode
+                # on fresh steps before committing the rest of this window.
+                if median(self.rates) <= self.required_rate:
+                    self._reject()
+                else:
+                    self.fallback = None
+            elif len(self.rates) == 16:
+                self._start_probe()
         elif rate <= self.threshold:
-            self._finish()
+            self._reject()
         elif self.confirming:
+            self.fallback = self.incumbent
             self.incumbent = self.probe
-            self._finish()
+            self.losses = 0
+            self._reset_samples()
         else:
             self.confirming = True
 
 
-def _committed_tokens(tokens: torch.Tensor, stop_pos: torch.Tensor | None) -> int:
+def _committed_tokens(tokens: torch.Tensor, stop_pos: torch.Tensor | None, active: list[bool] | None = None) -> int:
     """Count completed CPU output tokens, including the stop token itself."""
     valid = tokens.numpy() >= 0
+    if active is not None:
+        valid &= np.asarray(active)[:, None]
     # Most steps have no stop. Avoid allocating and reducing per-row counts
     # on the scheduler thread until a sequence actually finishes.
     if stop_pos is not None:
@@ -262,7 +310,7 @@ class AutoSpeculativePolicy:
         return k
 
     def observe(self, tokens: torch.Tensor, stop_pos: torch.Tensor | None, milliseconds: float,
-                proposal_k: int | None = None, *, adaptive: bool = False):
+                proposal_k: int | None = None, *, adaptive: bool = False, active: list[bool] | None = None):
         """Consume completed CPU outputs; ignore truncated positions after a
         stop."""
         if milliseconds <= 0 or not isfinite(milliseconds):
@@ -270,11 +318,20 @@ class AutoSpeculativePolicy:
         batch_size, width = tokens.shape
         if not batch_size:
             return
+        bucket = self._bucket(batch_size)
+        live = batch_size
+        if active is not None and not all(active):
+            # A prefetched batch may contain completed rows. Only learn
+            # from the survivors when they still represent the same bucket.
+            live = sum(active)
+            if not self.profile or self._bucket(live) != bucket:
+                return
+        else:
+            active = None
         k = width - 1 if proposal_k is None else proposal_k
         # Several active sizes share a bucket. Compare progress per request
         # so a trial cannot win solely by running with more active rows.
-        committed = _committed_tokens(tokens, stop_pos) / batch_size
-        bucket = self._bucket(batch_size)
+        committed = _committed_tokens(tokens, stop_pos, active) / live
         if self.profile:
             self.trials[bucket].observe((k, not adaptive), committed, milliseconds)
             return

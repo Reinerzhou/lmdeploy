@@ -189,16 +189,16 @@ class ARSpecStepInputs(StepInputs):
 
         # update inputs with rejected token adjustment
         step_seqlens = model_inputs.seq_length - extra_inputs.num_rejected_tokens
-        batch_size = step_seqlens.size(0)
-        input_ids = next_token_ids.new_empty((batch_size, num_spec_tokens + 1))
-        input_ids[:, 0] = next_token_ids
-        # The retained input window mirrors the scheduler reservation.
-        # Verification slices it to the width carried by extra_inputs.
+        # Reuse the padded scheduler output instead of copying drafts and
+        # filling the reserved suffix again. Keep the live width in extra_inputs.
         drafts = extra_inputs.output_draft_token_ids
-        input_ids[:, 1:1 + drafts.size(1)] = drafts
         if drafts.size(1) < num_spec_tokens:
-            input_ids[:, 1 + drafts.size(1):] = -1
-        input_ids = input_ids.flatten()[None, :]
+            padded = getattr(extra_outputs, 'draft_token_ids', None)
+            drafts = padded if padded is not None else torch.nn.functional.pad(
+                drafts, (0, num_spec_tokens - drafts.size(1)), value=-1)
+        input_ids = next_token_ids.new_empty((step_seqlens.size(0), num_spec_tokens + 1))
+        torch.cat((next_token_ids[:, None], drafts), dim=1, out=input_ids)
+        input_ids = input_ids.view(1, -1)
         self.model_inputs = model_inputs.step(input_ids, step_seqlens, ssm_state_cursor=self.ssm_state_cursor,
                                                next_query_len=num_spec_tokens + 1)
         self.extra_inputs = extra_inputs

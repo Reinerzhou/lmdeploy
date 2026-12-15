@@ -222,6 +222,17 @@ The nearest point initializes each active decode bucket. The scheduler groups 64
 16 blocks of four. It tests widths in descending order, trying the other verification mode at the current K.
 Two consecutive challenger blocks must each beat the fourth-fastest baseline block and improve overall
 committed tokens per row per millisecond by more than 3%. A trial lasts at most 16 dispatches in its bucket.
+Each step can commit at most K+1 tokens per row. The scheduler ends a trial early if the remaining
+steps could not win even with full acceptance and zero additional time.
+After changing K or verification mode, the scheduler checks four fresh blocks. It restores the previous mode
+if their median rate no longer beats the old average by more than 3%, or if 16 consecutive
+dispatches return no usable timing. Repeated unsuccessful trials space the next probes
+one to four baseline windows apart. When the baseline rate moves outside its previous
+range, the scheduler resumes probing early.
+
+Prefetched batches may contain completed requests. The scheduler counts only live rows,
+including the first stop token, and keeps the timing only if the live rows still fall in
+the original batch bucket.
 Full verification skips per-row synchronization for uniform drafts and for mixed drafts when every
 row covers the selected K. Shorter or unknown mixed prefixes still use adaptive verification. Omitting the profile retains online
 exploration and per-step adaptive verification.

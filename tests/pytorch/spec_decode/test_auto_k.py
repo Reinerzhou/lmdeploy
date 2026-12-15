@@ -154,6 +154,33 @@ def test_prefetched_results_train_the_measured_width():
     assert dispatch() == 1
 
 
+@pytest.mark.parametrize('live', [0, 24, 25, 31, 32])
+def test_profile_prefetch_counts_only_live_rows_in_the_dispatch_bucket(live):
+    policy = AutoSpeculativePolicy(8, [(32, 8)])
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.scheduler = Mock()
+    loop.inputs_maker = SimpleNamespace(auto_speculation=policy)
+    loop._make_infer_outputs = Mock()
+    running = [SimpleNamespace(status=MessageStatus.RUNNING if i < live else MessageStatus.STOPPED)
+               for i in range(32)]
+    tokens = torch.ones(32, 9, dtype=torch.long)
+    tokens[:live, 2:] = -1
+    stops = torch.full((32,), -1)
+    stops[0] = 0
+    saved = tokens.clone()
+    out = BatchedOutputs(tokens, stopped=None, stop_pos=stops, measured_proposal_k=8, spec_decode_ms=2.)
+    assert policy.select_step(32) == (8, True)
+    loop._finish_forward_output(out, running, None, None)
+    block = policy.trials[32].block
+    if live <= 24:
+        assert block.observations == 0
+    else:
+        assert block.observations == 1 and block.milliseconds == 2.
+        assert block.tokens == pytest.approx((2 * live - 1) / live)
+    assert set(policy.trials) == {32}
+    torch.testing.assert_close(tokens, saved)
+
+
 def test_timing_crosses_worker_output_as_milliseconds(monkeypatch):
     start, end = Mock(), Mock()
     events = Mock(side_effect=[start, end])
@@ -296,7 +323,7 @@ def test_profile_compares_adaptive_and_full_windows_and_ignores_delayed_samples(
         complete(8, False, 2)
     for _ in range(4):
         assert policy.select_step(32) == (3, True)
-        complete(3, False, 2)
+        complete(3, False, 1)  # 4 tokens/ms loses to 4.5 only after a whole block.
     for _ in range(64):
         assert policy.select_step(32) == (8, True)
         complete(8, False, 2)
@@ -351,6 +378,100 @@ def test_profile_aborts_unmeasurable_probe_and_discards_late_result():
         assert policy.select_step(1) == (3, True)
         policy.observe(torch.ones(1, 4), None, 1., proposal_k=3)
     assert policy.select_step(1) == (3, False)
+
+
+def _profile_steps(policy, mode, steps, rate=1.):
+    k, full = mode
+    tokens = torch.ones(64, k + 1)
+    for _ in range(steps):
+        assert policy.select_step(64) == mode
+        policy.observe(tokens, None, (k + 1) / rate, proposal_k=k, adaptive=not full)
+
+
+@pytest.mark.parametrize('confirming', [False, True])
+@pytest.mark.parametrize('steps', [1, 2, 3])
+def test_stop_probe_once_even_perfect_remaining_steps_cannot_win(confirming, steps):
+    policy = AutoSpeculativePolicy(8, [(64, 8)])
+    _profile_steps(policy, (8, True), 64)
+    if confirming:
+        _profile_steps(policy, (8, False), 4, 1.2)
+    # At most 36 tokens per row in four steps, with 36 ms already spent.
+    _profile_steps(policy, (8, False), steps, steps / 4)
+    assert policy.select_step(64) == (8, True)
+    policy.observe(torch.ones(64, 9), None, .01, proposal_k=8, adaptive=True)
+    trial = policy.trials[64]
+    assert trial.block.observations == 0 and trial.losses == 1
+
+
+def test_probe_bound_allows_a_short_adaptive_prefix_to_recover():
+    policy = AutoSpeculativePolicy(8, [(64, 8)])
+    _profile_steps(policy, (8, True), 64)
+    assert policy.select_step(64) == (8, False)
+    # Only two committed tokens now. The next three steps can still
+    # contribute nine each, enough to win at 29 tokens / 25 ms.
+    policy.observe(torch.ones(64, 2), None, 22., proposal_k=8, adaptive=True)
+    _profile_steps(policy, (8, False), 3, 9.)
+    _profile_steps(policy, (8, False), 4, 1.2)
+    assert policy.trials[64].incumbent == (8, False)
+
+
+def _promote_five():
+    policy = AutoSpeculativePolicy(8, [(64, 8), (128, 5)])
+    _profile_steps(policy, (8, True), 64)
+    _profile_steps(policy, (8, False), 4)
+    _profile_steps(policy, (8, True), 64)
+    _profile_steps(policy, (5, True), 8, 1.2)
+    assert policy.trials[64].incumbent == (5, True)
+    return policy
+
+
+@pytest.mark.parametrize('sustained', [True, False])
+def test_changed_k_must_sustain_progress_outside_the_trial(sustained):
+    policy = _promote_five()
+    # One fast block would inflate the aggregate rate. The other three
+    # blocks measure the sustained gain on a new set of steps.
+    _profile_steps(policy, (5, True), 4, 2.)
+    _profile_steps(policy, (5, True), 12, 1.1 if sustained else 1.01)
+    trial = policy.trials[64]
+    assert trial.fallback is None
+    assert trial.incumbent == (5 if sustained else 8, True)
+    assert len(trial.rates) == (4 if sustained else 0)
+    policy.observe(torch.ones(64, 9), None, .01, proposal_k=8 if sustained else 5)
+    assert trial.block.observations == 0
+
+
+def test_unmeasurable_new_k_falls_back_to_measured_mode():
+    policy = _promote_five()
+    for _ in range(16):
+        assert policy.select_step(64) == (5, True)
+    assert policy.select_step(64) == (8, True)
+    policy.observe(torch.ones(64, 6), None, .01, proposal_k=5)
+    trial = policy.trials[64]
+    assert trial.incumbent == (8, True) and trial.fallback is None
+    assert not trial.rates and not trial.block.observations
+
+
+def test_recheck_verification_mode_at_unchanged_k():
+    policy = AutoSpeculativePolicy(8, [(64, 8)])
+    _profile_steps(policy, (8, True), 64)
+    _profile_steps(policy, (8, False), 8, 1.2)
+    trial = policy.trials[64]
+    assert trial.incumbent == (8, False)
+    _profile_steps(policy, (8, False), 16, .95)
+    assert trial.incumbent == (8, True)
+    assert trial.fallback is None
+
+
+@pytest.mark.parametrize('rate', [1., .75, 1.25])
+def test_profile_limits_repeated_probes_but_responds_to_changed_rate(rate):
+    policy = AutoSpeculativePolicy(8, [(64, 8), (128, 5)])
+    for windows, mode in [(1, (8, False)), (1, (5, True)), (2, (8, False)), (3, (5, True))]:
+        _profile_steps(policy, (8, True), 64 * windows)
+        _profile_steps(policy, mode, 4)
+    _profile_steps(policy, (8, True), 64, rate)
+    if rate == 1.:
+        _profile_steps(policy, (8, True), 192)
+    assert policy.select_step(64) == (8, False)
 
 
 @pytest.mark.parametrize('capacity', [3, 8])
@@ -481,7 +602,9 @@ def test_short_adaptive_profile_keeps_learning_across_prefills(monkeypatch, batc
             out = outputs.pop()
             assert out.spec_decode_ms is not None and out.measured_proposal_k == k
             assert (out.verified_lengths == verified).all()
-            policy.observe(out.next_token_ids, None, 1., proposal_k=out.measured_proposal_k, adaptive=True)
+            # Hold the winning rate constant when verification shortens.
+            ms = (verified + 1) / (k + 1)
+            policy.observe(out.next_token_ids, None, ms, proposal_k=out.measured_proposal_k, adaptive=True)
 
         # A row that consumed the wider prefill draft cannot time the short policy.
         agent._verification_lengths.return_value = (np.array([k] * (batch - 1) + [8]), None)
