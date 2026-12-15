@@ -34,7 +34,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_write_token_cache_cuda,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
-from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
+from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer, kpool_all_fit_limit
 from lmdeploy.pytorch.consts import (
     GDN_REPLAY_CURSOR_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
@@ -1978,8 +1978,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             if not context.dp_meta.dp_is_decoding:
                 return False
             bound = context.dp_meta.max_kv_seqlen
-        pool = self.config.index_kpool
-        return bound is not None and 0 < bound and bound // pool <= self.config.index_topk // pool
+        return bound is not None and 0 < bound <= kpool_all_fit_limit(self.config)
 
     def prepare_inputs_for_generation(
         self,

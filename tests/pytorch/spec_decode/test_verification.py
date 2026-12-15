@@ -86,8 +86,12 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
     agent.inputs_strategy = SimpleNamespace(
         make_dummy=lambda *args, **kwargs: strategy.make_dummy(*args, **(kwargs | {'device': 'cpu'})),
         make_dummy_extra_inputs=strategy.make_dummy_extra_inputs)
-    agent.patched_model = SimpleNamespace(get_capture_batch_sizes=lambda: [1, 4, 8],
-                                          get_decode_warmup_variants=lambda: [{}, {'variant': 1}])
+    config = SimpleNamespace(index_topk=2048, index_kpool=4)
+    agent.patched_model = SimpleNamespace(
+        backend_config=SimpleNamespace(device_type='cuda', eager_mode=False),
+        get_model=lambda: SimpleNamespace(config=config),
+        get_capture_batch_sizes=lambda: [1, 4, 8],
+        get_decode_warmup_variants=lambda: [{'kpool_all_fit': False}, {'kpool_all_fit': True}])
     agent._warmup_prefill = lambda: None
     agent.adaptive = AdaptiveVerification(3) if adaptive else None
     agent.get_logits = lambda h: h
@@ -97,13 +101,13 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
 
     def profile(forward):
         forward()
-        return 2.5
+        return 1.5 if calls[-1][-1] else 2.5
 
     monkeypatch.setattr(worker, 'profile_forward', profile)
     calls = []
     def forward(inputs, decode_warmup_kwargs):
         assert inputs.ssm_state_meta.output_state_ids.shape[1] == inputs.max_q_seqlen
-        calls.append((inputs.seq_length.numel(), inputs.max_q_seqlen, bool(decode_warmup_kwargs)))
+        calls.append((inputs.seq_length.numel(), inputs.max_q_seqlen, decode_warmup_kwargs['kpool_all_fit']))
         return {'hidden_states': inputs.input_ids}
     agent._forward_impl = forward
     agent.warmup()
@@ -112,6 +116,9 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
                           for width in widths for variant in (False, True)}
     if adaptive:
         assert agent.adaptive.costs.target == {(b, w): 2.5 for b in (1, 4, 8) for w in widths}
+        assert agent.adaptive.costs.target_all_fit == {(b, w): 1.5 for b in (1, 4, 8) for w in widths}
+        assert agent.adaptive.costs.kpool_limit == 2051
+        assert agent.adaptive.costs.use_graphs
 
 
 def make_inputs(batch=2, device='cpu'):

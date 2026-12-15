@@ -679,7 +679,9 @@ class BaseModelAgent:
                 # do not warmup decoding for prefill engine
                 capture_batch_sizes = []
             if getattr(self, 'adaptive', None) is not None:
-                self.adaptive.costs = ForwardCosts()
+                backend = getattr(self.patched_model, 'backend_config', None)
+                graphs = backend is not None and backend.device_type == 'cuda' and not backend.eager_mode
+                self.adaptive.costs = ForwardCosts(use_graphs=graphs)
             for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
@@ -707,7 +709,13 @@ class BaseModelAgent:
                             def target_forward():
                                 hidden, _ = self.spec_agent.update_main_model_outputs(forward(), warmup_inputs)
                                 self.get_logits(hidden)
-                            self.adaptive.costs.target[num_tokens, width] = profile_forward(target_forward)
+                            costs = self.adaptive.costs
+                            table = costs.target
+                            if overrides.get('kpool_all_fit'):
+                                from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
+                                costs.kpool_limit = kpool_all_fit_limit(self.patched_model.get_model().config)
+                                table = costs.target_all_fit
+                            table[num_tokens, width] = profile_forward(target_forward)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -1288,7 +1296,9 @@ class BaseModelAgent:
                 features = None if direct else values
                 probs = values if direct else self.adaptive.probabilities(values)
                 anchor = int(config.method == 'dspark' and not config.dspark.sample_from_anchor)
-                costs = self.adaptive.costs.group_costs(batch, values.shape[1], next_k, config.method, anchor)
+                profile = self.adaptive.costs
+                costs = profile.group_costs(batch, values.shape[1], next_k, config.method, anchor,
+                                            all_fit_width=profile.all_fit_width(inputs))
                 lengths = self.adaptive.select(probs, available, costs)
         if distributed:
             group = self.dist_ctx.attn_tp_group.gpu_group

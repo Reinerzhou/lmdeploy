@@ -37,41 +37,61 @@ class ForwardCosts:
     draft: dict = field(default_factory=dict)
     context: dict = field(default_factory=dict)
     projection: dict = field(default_factory=dict)
+    use_graphs: bool = False
+    target_all_fit: dict = field(default_factory=dict)
+    kpool_limit: int = 0
 
     _tables: dict = field(default_factory=dict, init=False, repr=False)
 
-    def group_costs(self, batch, capacity, next_k, method, anchor_extra):
+    def all_fit_width(self, inputs):
+        """Largest TP query width that replays the short-context graph."""
+        if not self.kpool_limit or inputs.max_kv_seqlen is None or inputs.max_kv_seqlen < inputs.max_q_seqlen:
+            return 0
+        # select_verification_inputs replaces the reserved query width with
+        # the chosen prefix plus the target token, also for TP subgroups.
+        history = inputs.max_kv_seqlen - inputs.max_q_seqlen
+        return max(0, min(inputs.max_q_seqlen, self.kpool_limit - history))
+
+    def group_costs(self, batch, capacity, next_k, method, anchor_extra, *, all_fit_width=0, graph=True):
         """Reuse measured curves across requests until the next engine
         warmup."""
-        key = (method, next_k, anchor_extra)
+        graph = graph and self.use_graphs
+        key = (method, next_k, anchor_extra, all_fit_width, graph)
         table = self._tables.get(key)
         if table is None or table.shape[0] <= capacity or table.shape[1] <= batch:
             size = max(batch, max((b for b, _ in self.target), default=0))
             width = max(capacity, table.shape[0] - 1 if table is not None else 0)
-            table = self._interpolate(size, width, next_k, method, anchor_extra)
+            table = self._interpolate(size, width, next_k, method, anchor_extra, all_fit_width, graph)
             self._tables[key] = table
         return table[:capacity + 1, :batch + 1]
 
-    def _interpolate(self, batch, capacity, next_k, method, anchor_extra):
-        """Interpolate missing batch sizes.
+    def _interpolate(self, batch, capacity, next_k, method, anchor_extra, all_fit_width=0, graph=False):
+        """Round graph replays up to their capture buckets and interpolate
+        eager work.
 
         Index [k,n] costs one uniform group of n rows.
         """
         rows = np.arange(1, batch + 1)
 
-        def curve(table, width):
+        def curve(table, width, replay=False):
             points = sorted((b, value) for (b, w), value in table.items() if w == width)
             if not points:
                 raise RuntimeError(f'Missing adaptive verification warmup profile for query width {width}.')
-            return np.interp(rows, *zip(*points))
+            sizes, times = zip(*points)
+            if replay and graph:
+                # Match CUDAGraphRunner._get_capture_tokens independently
+                # for the target and draft runners' measured capture sizes.
+                return np.take(times, np.searchsorted(sizes, rows), mode='clip')
+            return np.interp(rows, sizes, times)
 
         result = np.zeros((capacity + 1, batch + 1))
         for k in range(capacity + 1):
-            target = curve(self.target, k + 1)
+            table = self.target_all_fit if k + 1 <= all_fit_width else self.target
+            target = curve(table, k + 1, replay=True)
             if method == 'dspark':
                 draft = curve(self.context, k + 1)
                 if next_k:
-                    draft = draft + curve(self.draft, next_k + anchor_extra)
+                    draft = draft + curve(self.draft, next_k + anchor_extra, replay=True)
             else:
                 draft = curve(self.draft, k + 1)
                 if next_k:
@@ -190,15 +210,25 @@ class DistributedVerification:
     latency: list[int]
     verified: int = 0
     fit_features: np.ndarray | None = None
+    kpool_limit: int = 0
 
     @classmethod
     def prepare(cls, inputs, extra, proposal, policy, config):
         capacity = policy.capacity
         if proposal is None:
             proposal = capacity
+        # The common decode flag and KV bound are known only after the
+        # gather. Send the leader's possible curves in the same collective:
+        # eager (mixed prefill), regular graph, then the all-fit graph.
+        costs = policy.costs
+        modes = [(False, 0)]
+        if costs.use_graphs:
+            modes.append((True, 0))
+            if costs.kpool_limit:
+                modes.append((True, capacity + 1))
         if not inputs.is_decoding or inputs.is_dummy:
             zeros = [0] * (capacity + 1)
-            return cls(extra, proposal, capacity, zeros, zeros)
+            return cls(extra, proposal, capacity, zeros, zeros * len(modes), kpool_limit=costs.kpool_limit)
         batch, width = extra.output_draft_token_ids.shape
         available = width
         if extra.mixed_draft_lengths:
@@ -214,10 +244,12 @@ class DistributedVerification:
                 fit_features = probs
                 probs = policy.probabilities(probs)
             expected[1:available + 1] = np.cumprod(probs, axis=1).sum(axis=0)
-        costs = policy.costs.group_costs(batch, capacity, proposal, 'dspark',
-                                         int(not config.dspark.sample_from_anchor))
+        anchor = int(not config.dspark.sample_from_anchor)
+        times = [costs.group_costs(batch, capacity, proposal, 'dspark', anchor,
+                                   graph=graph, all_fit_width=width)[:, batch] for graph, width in modes]
+        latency = np.maximum(1, np.rint(np.concatenate(times) * 1e6)).astype(int).tolist()
         return cls(extra, proposal, available, np.rint(expected.cumsum() * 1e6).astype(int).tolist(),
-                   np.maximum(1, np.rint(costs[:, batch] * 1e6)).astype(int).tolist(), fit_features=fit_features)
+                   latency, fit_features=fit_features, kpool_limit=costs.kpool_limit)
 
     def values(self):
         return [self.proposal, self.limit, *self.expected, *self.latency]
@@ -236,7 +268,15 @@ class DistributedVerification:
         if real_decode.any():
             end = int(votes[real_decode, 1].min()) + 1
             expected = votes[real_decode, 2:2 + end].sum(axis=0)
-            start = 2 + len(self.expected)
+            size = len(self.expected)
+            start = 2 + size
+            if len(self.latency) > size and decoding.all():
+                start += size
+                # DP graph replay uses the gathered, unsliced KV upper
+                # bound on every rank, including idle workers.
+                bounds = getattr(meta, 'max_kv_seqlen', None)
+                if self.kpool_limit and bounds is not None and 0 < int(bounds.max()) <= self.kpool_limit:
+                    start += size
             self.verified = int(np.argmax(expected / votes[leader, start:start + end]))
         self.extra = self.extra.clone(draft_length=self.proposal)
         if inputs.is_decoding:

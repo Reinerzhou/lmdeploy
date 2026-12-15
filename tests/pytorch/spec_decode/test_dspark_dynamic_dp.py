@@ -183,3 +183,88 @@ def test_dp_worker_calibrates_from_verified_output(monkeypatch):
     assert outputs.verified_lengths.tolist() == [3, 3]
     assert agent.adaptive.steps == 1
     np.testing.assert_equal(agent.adaptive.info[:, -1], [2, 1, 0])
+
+
+@pytest.mark.parametrize('graphs', [False, True])
+def test_replay_costs_round_up_only_graph_forwards(graphs):
+    policy = AdaptiveVerification(1)
+    costs = policy.costs
+    costs.use_graphs = graphs
+    for b in (1, 16, 32):
+        costs.target[b, 1] = b * 10.
+        costs.context[b, 1] = b
+        costs.draft[b, 1] = b * 100.
+    for batch, bucket in [(16, 16), (17, 32), (31, 32), (32, 32)]:
+        row = costs.group_costs(batch, 0, 1, 'dspark', 0)
+        # Context KV writes always run on the real rows.
+        assert row[0, batch] == 110 * (bucket if graphs else batch) + batch
+
+
+def test_graph_bucket_can_change_tp_verification_groups():
+    policy = AdaptiveVerification(1)
+    costs = policy.costs
+    costs.use_graphs = True
+    for b in (1, 16, 32):
+        for w in (1, 2):
+            costs.target[b, w] = 1. if w == 1 else 4.
+            costs.context[b, w] = 0.
+        costs.draft[b, 1] = 16. if b == 32 else 1.
+    probs = np.ones((17, 1))
+    probs[-1] = 0.
+    available = np.ones(17, dtype=int)
+    replay = costs.group_costs(17, 1, 1, 'dspark', 0)
+    np.testing.assert_equal(policy.select(probs, available, replay), [1] * 16 + [0])
+    eager = costs.group_costs(17, 1, 1, 'dspark', 0, graph=False)
+    assert len(set(policy.select(probs, available, eager))) == 1
+
+
+def _kpool_policy():
+    policy = _policy()
+    costs = policy.costs
+    costs.use_graphs = True
+    costs.kpool_limit = 2051
+    for b, width in costs.target:
+        costs.target[b, width] = 1. if width == 1 else 100.
+        costs.target_all_fit[b, width] = 1.
+    return policy
+
+
+def test_tp_kpool_graph_choice_uses_each_candidate_kv_bound():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.adaptive = _kpool_policy()
+    agent.need_output = True
+    config = SimpleNamespace(method='dspark', dspark=SimpleNamespace(enable_confidence_head=True,
+                                                                    sample_from_anchor=True))
+    agent.spec_agent = SimpleNamespace(specdecode_config=config)
+    view, extra = make_inputs(1)
+    extra.draft_features = torch.ones(1, 3)
+    for bound, best in [(2051, 3), (2052, 2), (2053, 1), (2054, 0), (None, 0), (0, 0), (-1, 0), (2051, 3)]:
+        view.max_kv_seqlen = bound
+        lengths, _ = agent._verification_lengths(view, extra, 3, False)
+        assert lengths.tolist() == [best]
+
+
+@pytest.mark.parametrize('bound,decoding,expected', [
+    (2051, True, 3), (2052, True, 0), (None, True, 0), (2051, False, 0)
+])
+def test_dp_kpool_uses_common_bound_even_if_leader_has_short_context(bound, decoding, expected):
+    config = SimpleNamespace(dspark=SimpleNamespace(enable_confidence_head=True, sample_from_anchor=True))
+    policy = _kpool_policy()
+    views, steps = [], []
+    for batch in (4, 2, 1):
+        view, extra = make_inputs(batch)
+        view.is_dummy = batch == 1
+        view.is_decoding = batch != 2 or decoding
+        extra.draft_features = torch.ones(batch, 3)
+        steps.append(DistributedVerification.prepare(view, extra, 3, policy, config))
+        views.append(view)
+    votes = torch.tensor([s.values() for s in steps])
+    for view, step in zip(views, steps):
+        meta = SimpleNamespace(is_decoding=torch.tensor([1, int(decoding), 1]),
+                               is_dummy=torch.tensor([0, 0, 1]), batch_size=torch.tensor([4, 2, 1]),
+                               max_kv_seqlen=torch.tensor([104, bound, 4]) if bound else None,
+                               num_tokens=torch.tensor([16, 8, 4]))
+        step.resolve(view, meta, votes)
+        assert step.verified == expected
