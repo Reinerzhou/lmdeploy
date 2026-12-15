@@ -45,6 +45,7 @@ from lmdeploy.pytorch.spec_decode.adaptive_verification import (
     DistributedVerification,
     ForwardCosts,
     profile_forward,
+    warmup_mixed_forward,
 )
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.spec_decode.verification import (
@@ -645,6 +646,17 @@ class BaseModelAgent:
             torch.cuda.synchronize()
             logger.debug('Warmup prefill done.')
 
+    def _decode_warmup_variants(self):
+        runner = self.patched_model
+        backend = getattr(runner, 'backend_config', None)
+        if (getattr(self, 'adaptive', None) is not None and backend is not None
+                and backend.device_type == 'cuda' and backend.eager_mode):
+            # Eager GLM still has two KPool paths even without graph capture.
+            variants = getattr(runner.get_model(), 'get_decode_warmup_variants', None)
+            if variants is not None:
+                return variants()
+        return runner.get_decode_warmup_variants()
+
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
@@ -702,7 +714,7 @@ class BaseModelAgent:
                     if dp > 1:
                         warmup_inputs.build_dp_meta([warmup_inputs.input_ids.numel()] * world_size)
                         warmup_inputs.dp_meta.dp_is_decoding = True
-                    for overrides in self.patched_model.get_decode_warmup_variants():
+                    for overrides in self._decode_warmup_variants():
                         forward = partial(self._forward_impl, warmup_inputs, decode_warmup_kwargs=overrides)
                         output = forward()
                         if getattr(self, 'adaptive', None) is not None:
@@ -713,6 +725,10 @@ class BaseModelAgent:
                                 costs.kpool_limit = kpool_all_fit_limit(self.patched_model.get_model().config)
                                 table = costs.target_all_fit
                             table[num_tokens, width] = profile_forward(forward)
+                            if dp > 1 and costs.use_graphs and table is costs.target:
+                                mixed = warmup_mixed_forward(self._forward_impl, warmup_inputs,
+                                                             decode_warmup_kwargs=overrides)
+                                costs.mixed_target[num_tokens, width] = profile_forward(mixed)
                             # Graph replay returns unpadded hidden states. The
                             # vocabulary projection runs outside the graph.
                             if (num_tokens, width) not in costs.target_projection:
@@ -729,6 +745,8 @@ class BaseModelAgent:
             self.spec_agent.warmup(max_batches, self.model_config)
             if getattr(self, 'adaptive', None) is not None:
                 self.adaptive.costs.draft = self.spec_agent.profile_costs
+                if dp > 1:
+                    self.adaptive.costs.mixed_draft = self.spec_agent.mixed_profile_costs
                 self.adaptive.costs.context = self.spec_agent.context_costs
                 self.adaptive.costs.projection = self.spec_agent.projection_costs
         elapsed_seconds = time.perf_counter() - warmup_start

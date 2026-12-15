@@ -249,9 +249,11 @@ def test_tp_kpool_graph_choice_uses_each_candidate_kv_bound():
 @pytest.mark.parametrize('bound,decoding,expected', [
     (2051, True, 3), (2052, True, 0), (None, True, 0), (2051, False, 0)
 ])
-def test_dp_kpool_uses_common_bound_even_if_leader_has_short_context(bound, decoding, expected):
+@pytest.mark.parametrize('graphs', [True, False])
+def test_dp_kpool_uses_common_bound_even_if_leader_has_short_context(bound, decoding, expected, graphs):
     config = SimpleNamespace(dspark=SimpleNamespace(enable_confidence_head=True, sample_from_anchor=True))
     policy = _kpool_policy()
+    policy.costs.use_graphs = graphs
     views, steps = [], []
     for batch in (4, 2, 1):
         view, extra = make_inputs(batch)
@@ -314,11 +316,13 @@ def test_mixed_dp_uses_largest_query_batch_and_decode_proposal(proposal, expecte
         costs.use_graphs = True
         for b in (1, 32):
             for w in range(1, 5):
-                costs.target[b, w] = w - .1
+                costs.target[b, w] = .01
+                costs.mixed_target[b, w] = w - .1
                 costs.context[b, w] = .1
                 # Deliberately inconsistent local measurements. Every
                 # peer must use the padded query rank's common curve.
-                costs.draft[b, w] = .1 * b if n == 32 and w == 1 else .01
+                costs.draft[b, w] = .01
+                costs.mixed_draft[b, w] = .1 * b if n == 32 and w == 1 else .01
         view, extra = make_inputs(n)
         view.is_decoding = n == 1
         extra.draft_features = torch.full((n, 3), .5)

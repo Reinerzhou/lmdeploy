@@ -24,7 +24,7 @@ from ..engine.model_agent.agent import BatchedLogProbs
 from ..model_inputs import DPMeta, ModelInputs
 from ..strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..strategies.base.model_agent import ExtraInputs
-from .adaptive_verification import draft_log_odds, profile_forward
+from .adaptive_verification import draft_log_odds, profile_forward, warmup_mixed_forward
 from .base import BaseSpecModelAgent
 from .guided_spec_helper import GuidedSpecHelper
 from .proposers.base import (
@@ -675,6 +675,10 @@ class SpecModelAgent(BaseSpecModelAgent):
 
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
             adaptive = getattr(self, 'adaptive_verification', False)
+            self.mixed_profile_costs = {}
+            backend = getattr(self.proposer.model, 'backend_config', None)
+            profile_mixed = (adaptive and dist_config.dp > 1 and backend is not None
+                             and backend.device_type == 'cuda' and not backend.eager_mode)
             if adaptive and not capture_batch_sizes:
                 capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
@@ -734,6 +738,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                         if adaptive and case.is_decoding:
                             self.profile_costs[case.batch_size, case.max_q_seqlen] = profile_forward(
                                 lambda: self._forward_impl(forward_inputs))
+                            if profile_mixed:
+                                mixed = warmup_mixed_forward(self._forward_impl, forward_inputs)
+                                self.mixed_profile_costs[case.batch_size, case.max_q_seqlen] = profile_forward(mixed)
                     torch.cuda.synchronize()
                 return
 

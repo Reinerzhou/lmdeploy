@@ -62,12 +62,14 @@ def test_dynamic_validation_precedes_model_download(setting):
                                 engine, CacheConfig(8, 64, 0, 0), DistConfig())
 
 
-@pytest.mark.parametrize('adaptive', [False, True])
-def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive):
+@pytest.mark.parametrize('adaptive,eager,dp', [(False, False, 1), (True, False, 1),
+                                              (True, True, 2), (True, False, 2)])
+def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive, eager, dp):
     from lmdeploy.pytorch import envs
-    from lmdeploy.pytorch.config import CacheConfig, DistConfig
+    from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.engine.model_agent import agent as worker
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.model_inputs import DPMeta
     from lmdeploy.pytorch.spec_decode.adaptive_verification import AdaptiveVerification
     from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
     from lmdeploy.pytorch.strategies.base.model_inputs import MakeDummyMeta
@@ -78,7 +80,10 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
     agent.rank, agent.stream = 1, None
     agent.all_context = nullcontext
     agent.cache_config = CacheConfig(8, 64, 0, 0)
-    agent.dist_config = DistConfig()
+    agent.dist_config = SimpleNamespace(dp=dp, world_size=dp)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None)
+    monkeypatch.setattr(worker.dist, 'barrier', lambda group: None)
+    monkeypatch.setattr(DPMeta, 'build', lambda n, counts: DPMeta(tp_sizes=counts, moe_tp_sizes=counts))
     agent.model_config = SimpleNamespace(vocab_size=32)
     agent.verification_policy = BatchVerificationPolicy(3, [(2, 3), (4, 2), (8, 1)])
     agent.make_dummy_meta = MakeDummyMeta(use_ssm=True, compact_bank_width=5)
@@ -87,17 +92,18 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
         make_dummy=lambda *args, **kwargs: strategy.make_dummy(*args, **(kwargs | {'device': 'cpu'})),
         make_dummy_extra_inputs=strategy.make_dummy_extra_inputs)
     config = SimpleNamespace(index_topk=2048, index_kpool=4)
+    variants = ({'kpool_all_fit': False}, {'kpool_all_fit': True})
     agent.patched_model = SimpleNamespace(
-        backend_config=SimpleNamespace(device_type='cuda', eager_mode=False),
-        get_model=lambda: SimpleNamespace(config=config),
+        backend_config=SimpleNamespace(device_type='cuda', eager_mode=eager),
+        get_model=lambda: SimpleNamespace(config=config, get_decode_warmup_variants=lambda: variants),
         get_capture_batch_sizes=lambda: [1, 4, 8],
-        get_decode_warmup_variants=lambda: [{'kpool_all_fit': False}, {'kpool_all_fit': True}])
+        get_decode_warmup_variants=lambda: ({},) if eager else variants)
     agent._warmup_prefill = lambda: None
     agent.adaptive = AdaptiveVerification(3) if adaptive else None
     projected = []
     agent.get_logits = lambda h: projected.append(h.numel())
     agent.spec_agent = SimpleNamespace(warmup=lambda *args: None,
-                                       profile_costs={}, context_costs={}, projection_costs={},
+                                       profile_costs={}, context_costs={}, projection_costs={}, mixed_profile_costs={},
                                        update_main_model_outputs=lambda out, _: (out['hidden_states'], out))
 
     def profile(forward):
@@ -106,10 +112,15 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
 
     monkeypatch.setattr(worker, 'profile_forward', profile)
     calls = []
+    mixed = []
+
     def forward(inputs, decode_warmup_kwargs):
         assert inputs.ssm_state_meta.output_state_ids.shape[1] == inputs.max_q_seqlen
         calls.append((inputs.seq_length.numel(), inputs.max_q_seqlen, decode_warmup_kwargs['kpool_all_fit']))
+        if dp > 1 and not inputs.dp_meta.dp_is_decoding:
+            mixed.append(calls[-1])
         return {'hidden_states': inputs.input_ids}
+
     agent._forward_impl = forward
     agent.warmup()
     widths = (1, 2, 3, 4) if adaptive else (2, 3, 4)
@@ -121,7 +132,12 @@ def test_warmup_covers_every_batch_width_and_state_variant(monkeypatch, adaptive
         assert agent.adaptive.costs.target_projection == {(b, w): 2.5 for b in (1, 4, 8) for w in widths}
         assert sorted(projected) == sorted(b * w for b in (1, 4, 8) for w in widths for _ in range(2))
         assert agent.adaptive.costs.kpool_limit == 2051
-        assert agent.adaptive.costs.use_graphs
+        assert agent.adaptive.costs.use_graphs == (not eager)
+        costs = agent.adaptive.costs
+        assert costs.mixed_target == (costs.target if dp > 1 and not eager else {})
+        assert set(mixed) == {(b, w, False) for b, w in costs.mixed_target}
+        if dp > 1:
+            assert costs.mixed_draft is agent.spec_agent.mixed_profile_costs
 
 
 def make_inputs(batch=2, device='cpu'):

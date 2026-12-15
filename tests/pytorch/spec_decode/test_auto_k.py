@@ -55,6 +55,20 @@ def test_auto_graph_widths(capacity, expected):
     assert verification_query_lengths(None, None, capacity + 1, auto_k=True) == expected
 
 
+@pytest.mark.parametrize('rows_for_three', [17, 24])
+def test_online_bucket_compares_committed_tokens_per_row(rows_for_three):
+    # The same graph can run 17 or 24 requests. A wider sample must
+    # not win just because it happened to have more active requests.
+    policy = AutoSpeculativePolicy(8)
+    for k in policy.candidates:
+        batch = rows_for_three if k == 3 else 17
+        elapsed = {3: 3.2, 5: 4.}.get(k, 10.)
+        for _ in range(2):
+            assert policy.select(batch) == k
+            policy.observe(torch.ones(batch, k + 1), None, elapsed)
+    assert policy.select(17) == 5
+
+
 def test_learns_by_batch_from_time_acceptance_and_stops():
     policy = AutoSpeculativePolicy(3)
     for batch in (1, 8):

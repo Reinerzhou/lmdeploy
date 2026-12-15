@@ -268,11 +268,15 @@ class AutoSpeculativePolicy:
         if milliseconds <= 0 or not isfinite(milliseconds):
             return
         batch_size, width = tokens.shape
+        if not batch_size:
+            return
         k = width - 1 if proposal_k is None else proposal_k
-        committed = _committed_tokens(tokens, stop_pos)
+        # Several active sizes share a bucket. Compare progress per request
+        # so a trial cannot win solely by running with more active rows.
+        committed = _committed_tokens(tokens, stop_pos) / batch_size
         bucket = self._bucket(batch_size)
         if self.profile:
-            self.trials[bucket].observe((k, not adaptive), committed / batch_size, milliseconds)
+            self.trials[bucket].observe((k, not adaptive), committed, milliseconds)
             return
         widths = self.samples[bucket]
         sample = widths[k]

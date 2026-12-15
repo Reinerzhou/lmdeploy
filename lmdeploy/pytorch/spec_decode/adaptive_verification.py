@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Acceptance estimation and cost-based allocation for speculative
 verification."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 
 import numpy as np
 import torch
@@ -18,6 +19,15 @@ def profile_forward(forward):
     end.record()
     end.synchronize()
     return max(start.elapsed_time(end) / replays, 1e-6)
+
+
+def warmup_mixed_forward(forward, inputs, **kwargs):
+    """Warm a local decode forward with a peer in prefill, outside the full
+    graph."""
+    mixed = inputs.clone(dp_meta=replace(inputs.dp_meta, dp_is_decoding=False))
+    call = partial(forward, mixed, **kwargs)
+    call()
+    return call
 
 
 def draft_log_odds(logits, tokens):
@@ -41,6 +51,8 @@ class ForwardCosts:
     target_all_fit: dict = field(default_factory=dict)
     target_projection: dict = field(default_factory=dict)
     kpool_limit: int = 0
+    mixed_target: dict = field(default_factory=dict)
+    mixed_draft: dict = field(default_factory=dict)
 
     _tables: dict = field(default_factory=dict, init=False, repr=False)
     _queries: dict = field(default_factory=dict, init=False, repr=False)
@@ -59,14 +71,16 @@ class ForwardCosts:
                 points = sorted((b, t) for (b, w), t in self.draft.items() if w == width)
                 if points:
                     rows, times = zip(*points)
-                    eager[k] = round(np.interp(batch, rows, times) * 1e6)
                     idx = min(np.searchsorted(rows, batch), len(rows) - 1)
                     replay[k] = round(times[idx] * 1e6)
+                    if self.mixed_draft:
+                        times = [self.mixed_draft[b, width] for b in rows]
+                    eager[k] = round(np.interp(batch, rows, times) * 1e6)
             self._queries[key] = eager + replay if self.use_graphs else eager
         return self._queries[key]
 
     def all_fit_width(self, inputs):
-        """Largest TP query width that replays the short-context graph."""
+        """Largest TP query width taking the short-context path."""
         if not self.kpool_limit or inputs.max_kv_seqlen is None or inputs.max_kv_seqlen < inputs.max_q_seqlen:
             return 0
         # select_verification_inputs replaces the reserved query width with
@@ -109,6 +123,8 @@ class ForwardCosts:
         result = np.zeros((capacity + 1, batch + 1))
         for k in range(capacity + 1):
             table = self.target_all_fit if k + 1 <= all_fit_width else self.target
+            if not graph and self.mixed_target:
+                table = self.mixed_target
             target = curve(table, k + 1, replay=True)
             if self.target_projection:
                 target = target + curve(self.target_projection, k + 1)
@@ -245,13 +261,13 @@ class DistributedVerification:
             proposal = capacity
         # The common decode flag and KV bound are known only after the
         # gather. Send the leader's possible curves in the same collective:
-        # eager (mixed prefill), regular graph, then the all-fit graph.
+        # mixed prefill, optional full graph, then the optional short path.
         costs = policy.costs
         modes = [(False, 0)]
         if costs.use_graphs:
             modes.append((True, 0))
-            if costs.kpool_limit:
-                modes.append((True, capacity + 1))
+        if costs.kpool_limit:
+            modes.append((costs.use_graphs, capacity + 1))
         anchor = int(not config.dspark.sample_from_anchor)
         queries = costs.dspark_query_times(inputs.seq_length.numel(), capacity, anchor)
         if not inputs.is_decoding or inputs.is_dummy:
@@ -299,11 +315,13 @@ class DistributedVerification:
             expected = votes[real_decode, 2:2 + end].sum(axis=0)
             size = len(self.expected)
             start = 2 + size
-            graph = len(self.latency) > size and decoding.all()
-            if graph:
-                start += size
-                # DP graph replay uses the gathered, unsliced KV upper
-                # bound on every rank, including idle workers.
+            all_decode = decoding.all()
+            graph = all_decode and len(self.query_times) > size
+            if all_decode:
+                if graph:
+                    start += size
+                # Both eager and graph decode use the common, unsliced
+                # KV upper bound. Mixed DP never takes the short path.
                 bounds = getattr(meta, 'max_kv_seqlen', None)
                 if self.kpool_limit and bounds is not None and 0 < int(bounds.max()) <= self.kpool_limit:
                     start += size
