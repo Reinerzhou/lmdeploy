@@ -1443,6 +1443,8 @@ class BaseModelAgent:
                         timer = None
                     if inputs.is_decoding and not inputs.is_dummy:
                         lengths = np.full(inputs.seq_length.numel(), dp_verification.verified)
+                        if dp_verification.verified:
+                            fit_features = dp_verification.fit_features
             # skip dummy forward.
             if inputs is None:
                 start_kv_connector_save(self.kv_connector, connector_step)

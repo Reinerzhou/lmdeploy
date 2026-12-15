@@ -115,3 +115,71 @@ def test_glm_flash_anchor_confidences_follow_actual_markov_path():
             torch.testing.assert_close(score, expected)
             prev = tokens[:, i]
         assert len(scores) == width
+
+
+def test_dp_calibration_preserves_only_real_log_odds():
+    config = SimpleNamespace(dspark=SimpleNamespace(enable_confidence_head=False, sample_from_anchor=True))
+    view, extra = make_inputs(2)
+    extra.mixed_draft_lengths = True
+    extra.output_draft_token_ids[1, 2] = -1
+    extra.draft_features = torch.tensor([[1., 2., 3.], [-1., -2., 0.]])
+    policy = _policy()
+    tp = _policy()
+    step = DistributedVerification.prepare(view, extra, 3, policy, config)
+    expected = extra.draft_features[:, :2].numpy()
+    np.testing.assert_equal(step.fit_features, expected)
+    for _ in range(100):
+        lengths, accepted = np.array([2, 2]), np.array([2, 0])
+        policy.observe(step.fit_features, lengths, accepted)
+        tp.observe(expected, lengths, accepted)
+    assert policy.slope != .5
+    assert policy.bias[0] != -.2 and policy.bias[2] == -.2
+    assert policy.slope == tp.slope
+    np.testing.assert_equal(policy.bias, tp.bias)
+    view.is_dummy = True
+    assert DistributedVerification.prepare(view, extra, 3, policy, config).fit_features is None
+    view.is_dummy, view.is_decoding = False, False
+    assert DistributedVerification.prepare(view, extra, 3, policy, config).fit_features is None
+    view.is_decoding = True
+    config.dspark.enable_confidence_head = True
+    assert DistributedVerification.prepare(view, extra, 3, policy, config).fit_features is None
+
+
+def test_dp_worker_calibrates_from_verified_output(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from lmdeploy.pytorch.engine.model_agent import agent as worker
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+
+    ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=2, attn_tp=1))
+    monkeypatch.setattr(worker, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank, agent.need_output = 0, True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = None
+    agent.step_inputs = Mock()
+    agent.adaptive = _policy()
+    config = SimpleNamespace(dspark=SimpleNamespace(enable_confidence_head=False, sample_from_anchor=True))
+    agent.spec_agent = SimpleNamespace(specdecode_config=config)
+    view, extra = make_inputs(2)
+    view.ssm_state_meta = None
+    extra.draft_features = torch.full((2, 3), 4.)
+    agent._get_inputs_from_delta = Mock(return_value=(view, extra, Mock(), Mock()))
+
+    async def gather(inputs, step):
+        meta = SimpleNamespace(is_dummy=torch.tensor([0, 1]), is_decoding=torch.tensor([1, 1]),
+                               batch_size=torch.tensor([2, 1]), num_tokens=torch.tensor([8, 4]))
+        result = step.resolve(inputs, meta, torch.tensor([step.values()] * 2))
+        result.dp_meta = SimpleNamespace(dp_is_decoding=True)
+        return result, False
+
+    agent._prepare_dp_v1 = gather
+    agent._async_model_forward = AsyncMock(return_value={})
+    tokens = torch.tensor([[0, 1, -1, -1], [3, -1, -1, -1]])
+    outputs = BatchedOutputs(tokens, None)
+    agent._generation_outputs = AsyncMock(return_value=(view, extra, Mock(), None, tokens[:, 0], outputs, None))
+    agent._push_output = Mock()
+    asyncio.run(agent._async_step(None, delta=Mock()))
+    assert outputs.verified_lengths.tolist() == [3, 3]
+    assert agent.adaptive.steps == 1
+    np.testing.assert_equal(agent.adaptive.info[:, -1], [2, 1, 0])

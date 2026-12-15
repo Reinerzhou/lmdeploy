@@ -189,6 +189,7 @@ class DistributedVerification:
     expected: list[int]
     latency: list[int]
     verified: int = 0
+    fit_features: np.ndarray | None = None
 
     @classmethod
     def prepare(cls, inputs, extra, proposal, policy, config):
@@ -204,15 +205,19 @@ class DistributedVerification:
             available = int((extra.output_draft_token_ids >= 0).sum(-1).min().item())
         expected = np.zeros(capacity + 1)
         expected[0] = batch
+        fit_features = None
         if available:
             probs = extra.draft_features[:, :available].float().cpu().numpy()
             if not config.dspark.enable_confidence_head:
+                # Retain local, unpadded log odds. Only expected token
+                # counts and costs participate in the DP exchange.
+                fit_features = probs
                 probs = policy.probabilities(probs)
             expected[1:available + 1] = np.cumprod(probs, axis=1).sum(axis=0)
         costs = policy.costs.group_costs(batch, capacity, proposal, 'dspark',
                                          int(not config.dspark.sample_from_anchor))
         return cls(extra, proposal, available, np.rint(expected.cumsum() * 1e6).astype(int).tolist(),
-                   np.maximum(1, np.rint(costs[:, batch] * 1e6)).astype(int).tolist())
+                   np.maximum(1, np.rint(costs[:, batch] * 1e6)).astype(int).tolist(), fit_features=fit_features)
 
     def values(self):
         return [self.proposal, self.limit, *self.expected, *self.latency]
