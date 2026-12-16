@@ -9,6 +9,9 @@ import torch
 
 from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
 from lmdeploy.messages import SpeculativeConfig
+from lmdeploy.pytorch.compact_state import SSMStateCursor, SSMStateMetadata
+from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+from lmdeploy.pytorch.model_inputs import ModelInputsDelta
 from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlash2DraftModel, DFlash2SelectorGraph
 from lmdeploy.pytorch.spec_decode.adaptive_verification import ForwardCosts
 from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
@@ -21,6 +24,7 @@ from lmdeploy.pytorch.strategies.ar_spec.model_agent import (
     ARSpecModelAgentStrategy,
     ARSpecStoppingCriteria,
 )
+from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
 
@@ -67,6 +71,74 @@ def _extra(rows, k):
     q = CandidateProposal(candidates, probs, ids.clone(), seq + 1, seq * 2, seq > 0, seq)
     return ARSpecExtraInputs(output_draft_token_ids=ids, draft_features=ids.float(),
                              num_rejected_tokens=torch.zeros_like(seq), proposal=q, preserve_drafts=True)
+
+
+@pytest.mark.parametrize('order', [[0, 1, 2], [2, 1, 0], [1, 2], []])
+@pytest.mark.parametrize('mirror', [True, False])
+def test_dflash2_reindex_identity_preserves_only_retained_rows(order, mirror):
+    rows = torch.tensor([1, 3, 5])
+    extra = _extra(rows.tolist(), 7)
+    extra.target_logits = torch.ones(3, 8, 16)
+    extra.draft_length = 5
+    inputs = make_dummy_inputs(3, 8, True)
+    inputs.is_dummy = False
+    inputs.input_ids = torch.cat((rows[:, None] + 1, extra.output_draft_token_ids), 1).reshape(1, -1)
+    inputs.state_offsets = rows
+    inputs.history_lengths = rows * 2
+    inputs.mrope_pos_ids = torch.arange(72).reshape(3, 24)
+    bank = torch.arange(27).reshape(3, 9)
+    inputs.ssm_state_meta = SSMStateMetadata(bank, bank[:, 0].contiguous(), bank[:, 1:].contiguous())
+    sampling = SamplingInputsDelta(num_ignore_eos=rows, random_offsets=rows.clone())
+    steps = ARSpecStepInputs(model_inputs=inputs, extra_inputs=extra, sampling_delta=sampling,
+                             stopping_criteria=ARSpecStoppingCriteria(rows + 30), _num_spec_tokens=7)
+    idx = torch.tensor(order, dtype=torch.long)
+    blocks = idx[:, None] + 11
+    delta = ModelInputsDelta(indices=idx, indice_cpu=idx.numpy() if mirror else None, block_offsets=blocks,
+                             max_q_seqlen=8, max_kv_seqlen=40, sum_kv_seqlen=40 * len(order),
+                             num_ignored_history=idx + 10)
+    steps.apply_delta(delta)
+    retained = steps.extra_inputs
+    out = steps.model_inputs
+    reused = mirror and order == [0, 1, 2]
+    assert (retained.proposal is extra.proposal) == reused
+    assert (out.ssm_state_meta is inputs.ssm_state_meta) == reused
+    assert retained.target_logits is None and retained.draft_length is None
+    assert out.block_offsets is blocks and out.max_kv_seqlen == 40
+    torch.testing.assert_close(out.num_ignored_history, idx + 10)
+    torch.testing.assert_close(out.ssm_state_meta.state_ids, bank[idx])
+    torch.testing.assert_close(out.mrope_pos_ids, inputs.mrope_pos_ids.view(3, 3, 8)[:, idx].reshape(3, -1))
+    torch.testing.assert_close(steps.stopping_criteria.num_appendable_ids, rows[idx] + 30)
+    torch.testing.assert_close(steps.sampling_delta.random_offsets, rows[idx])
+    steps.sampling_delta.random_offsets.add_(1)
+    torch.testing.assert_close(sampling.random_offsets, rows)
+    retained.proposal.validate(retained.output_draft_token_ids, out.input_ids.reshape(-1, 8), out.history_lengths,
+                               rows[idx])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA compact state rebinding')
+def test_dflash2_identity_rebinds_fresh_cuda_bank():
+    with torch.device('cuda'):
+        rows = torch.tensor([1, 3, 5])
+        extra = _extra([1, 3, 5], 7)
+        bank = torch.arange(10, 37).reshape(3, 9)
+        inputs = make_dummy_inputs(3, 8, True, device='cuda')
+        inputs.is_dummy = False
+        inputs.state_offsets = rows
+        inputs.ssm_state_meta = SSMStateMetadata(bank, bank[:, 0].contiguous(), bank[:, 1:].contiguous(),
+                                                partial_bank=True)
+        steps = ARSpecStepInputs(model_inputs=inputs, extra_inputs=extra, _num_spec_tokens=7,
+                                 stopping_criteria=ARSpecStoppingCriteria(rows + 30),
+                                 sampling_delta=SamplingInputsDelta(num_ignore_eos=rows, random_offsets=rows.clone()),
+                                 ssm_state_cursor=SSMStateCursor(8))
+        delta = ModelInputsDelta(torch.arange(3), rows[:, None], torch.arange(3, device='cpu').numpy(),
+                                 8, 40, 120, ssm_state_ids=bank + 100)
+    steps.apply_delta(delta)
+    state = steps.model_inputs.ssm_state_meta
+    assert steps.extra_inputs.proposal is extra.proposal
+    assert not state.partial_bank and inputs.ssm_state_meta.partial_bank
+    torch.testing.assert_close(state.state_ids, delta.ssm_state_ids)
+    torch.testing.assert_close(state.input_state_ids, bank[:, 0])
+    torch.testing.assert_close(inputs.ssm_state_meta.state_ids, bank)
 
 
 @pytest.mark.parametrize('left,right', [(3, 7), (7, 5), (7, 7)])

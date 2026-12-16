@@ -29,6 +29,8 @@ class CandidateProposal:
     def select(self, indices):
         """Index every present field identically; basic indexing may retain
         storage views."""
+        if indices is Ellipsis:
+            return self
         return type(self)(**{f.name: (getattr(self, f.name)[indices] if getattr(self, f.name) is not None else None)
                             for f in fields(self)})
 

@@ -14,6 +14,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 from torch.profiler import record_function
 
@@ -31,10 +32,12 @@ def _reindex_model_inputs_arspec(
     inputs: ModelInputs,
     delta: ModelInputsDelta,
     num_spec_tokens: int,
+    *,
+    same_rows: bool = False,
 ) -> ModelInputs:
     """Reindex AR Spec model inputs by delta.indices."""
     assert inputs.is_decoding, 'Only support update_delta in decoding.'
-    indices = delta.indices
+    indices = Ellipsis if same_rows else delta.indices
     indice_cpu = delta.indice_cpu
     block_offsets = delta.block_offsets
     max_q_seqlen = delta.max_q_seqlen
@@ -162,10 +165,22 @@ class ARSpecStepInputs(StepInputs):
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
+        # DFlash2 keeps a worker-owned conditional distribution per row.
+        # Use the scheduler's CPU mirror to recognize identity, including
+        # row order, without synchronizing a device tensor. Still apply
+        # fresh KV bounds and block tables, and rebind the compact bank.
+        rows = delta.indice_cpu
+        batch = self.model_inputs.seq_length.numel()
+        same_rows = (getattr(self.extra_inputs, 'proposal', None) is not None and rows is not None
+                     and len(rows) == batch and np.array_equal(rows, np.arange(batch)))
         self.model_inputs = _reindex_model_inputs_arspec(
-            self.model_inputs, delta, self._num_spec_tokens)
-        # reindex extra inputs (output_draft_token_ids, num_rejected_tokens)
-        self.extra_inputs = self.extra_inputs.update(delta)
+            self.model_inputs, delta, self._num_spec_tokens, same_rows=same_rows)
+        # Always drop transient target outputs. Only immutable rows can
+        # use views. Sampling offsets are advanced in place.
+        if same_rows:
+            self.extra_inputs = self.extra_inputs.select_rows(Ellipsis)
+        else:
+            self.extra_inputs = self.extra_inputs.update(delta)
         self.stopping_criteria = self.stopping_criteria.update(delta)
         self.sampling_delta = reindex_sampling_delta(self.sampling_delta, delta)
 
