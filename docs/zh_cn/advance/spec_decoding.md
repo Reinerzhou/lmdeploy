@@ -364,10 +364,10 @@ if __name__ == '__main__':
 
 请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
 
-| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
-| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+| Target                  | DFlash2 draft                  | 并行方式                                    | Prefix 复用                              |
+| ----------------------- | ------------------------------ | ------------------------------------------- | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP                            | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2、DP4/EP4/TP1 或 DP4/EP8/TP2 | 本地及 Mooncake Store prefill checkpoint |
 
 #### DFlash2 动态草稿与验证
 
@@ -389,7 +389,20 @@ lmdeploy serve api_server "$TARGET" \
 使用实测的每行单位时间提交量比较不同长度。DFlash2 用主模型输出头生成候选，
 再根据锚点和前一个 token 计算条件概率。自适应验证可以只验证草稿的前缀，
 并保留该前缀对应的条件分布。验证长度可以小于最短的草稿候选长度。
-将最后两行动态选项一起移除即可使用固定 K=7。动态模式限 DP=EP=DCP=1。
+将最后两行动态选项一起移除即可使用固定 K=7。DCP 保持为 1。
+
+使用 compact 状态的 FP8 Flash 主模型和 BF16 DFlash2 草稿时，
+也可在单机 8 卡上运行 DP4、注意力 TP2 和 EP8。
+设置 `LMDEPLOY_DP_MASTER_ADDR=127.0.0.1` 和 `LMDEPLOY_DP_MASTER_PORT=9300`。
+把上例的 `--tp 4 --max-batch-size 128` 改为
+`--dp 4 --tp 2 --ep 8 --max-batch-size 32 --distributed-executor-backend ray`，
+通过路由器将请求分发到 4 个服务端口。配置示例 `[[1,7],[8,7],[16,5],[32,7]]`
+中的批量指单个副本的活跃解码行数，初始长度应按实际部署校准。
+
+每个注意力组只提供一份反馈。解码行数最多的副本决定草稿长度和验证模式。
+各副本采用同一验证长度，上限为所有活跃副本中最短的有效前缀。
+短请求可在相同轮次进入预填充，减少对解码图回放的打断，但可能增加首包延迟。
+其余已支持的 DP 布局仅支持固定 K。
 
 #### GLM-5.3
 
@@ -459,7 +472,7 @@ Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
 producer 和 consumer 应使用相同协议版本。
 
-DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
-（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
+DP/EP 使用 DP2/EP4/TP2、DP4/EP4/TP1 或 DP4/EP8/TP2，dense MLP TP 必须等于 attention TP
+（`mlp_tp_size` 分别为 2、1 或 2）。DCP 保持为 1。不支持 PCG、prefill microbatch、
 EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
 上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。

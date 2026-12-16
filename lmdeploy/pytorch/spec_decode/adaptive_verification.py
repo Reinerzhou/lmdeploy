@@ -57,10 +57,10 @@ class ForwardCosts:
     _tables: dict = field(default_factory=dict, init=False, repr=False)
     _queries: dict = field(default_factory=dict, init=False, repr=False)
 
-    def dspark_query_times(self, batch, capacity, anchor_extra):
-        """DP query costs by proposal length, before the global batch and
-        proposal are known."""
-        key = (batch, capacity, anchor_extra, self.use_graphs)
+    def block_query_times(self, batch, capacity, anchor_extra, method):
+        """Time one padded block query, including the shared head for
+        DFlash2."""
+        key = (batch, capacity, anchor_extra, self.use_graphs, method)
         if key not in self._queries:
             # Widths not warmed by Auto K cannot be selected. Keep a fixed
             # vector size across ranks, including prefill and dummy ranks.
@@ -72,10 +72,14 @@ class ForwardCosts:
                 if points:
                     rows, times = zip(*points)
                     idx = min(np.searchsorted(rows, batch), len(rows) - 1)
-                    replay[k] = round(times[idx] * 1e6)
+                    # DFlash2 profiles its target head and conditional selector
+                    # outside the draft transformer. DSpark includes its head.
+                    projection = ([self.projection[b, width] for b in rows] if method == 'dflash'
+                                  else [0.] * len(rows))
+                    replay[k] = round((times[idx] + projection[idx]) * 1e6)
                     if self.mixed_draft:
                         times = [self.mixed_draft[b, width] for b in rows]
-                    eager[k] = round(np.interp(batch, rows, times) * 1e6)
+                    eager[k] = round(np.interp(batch, rows, np.add(times, projection)) * 1e6)
             self._queries[key] = eager + replay if self.use_graphs else eager
         return self._queries[key]
 
@@ -240,7 +244,7 @@ class AdaptiveVerification:
 
 @dataclass
 class DistributedVerification:
-    """Choose one target width and one DSpark query width per EP step.
+    """Choose one target width and one block query width per EP step.
 
     All ranks exchange the same number of integers through the existing DP metadata gather. Only real decode rows
     contribute expected token counts. Use the busiest decode rank's timing curve since graphs pad to its batch.
@@ -255,12 +259,16 @@ class DistributedVerification:
     verified: int = 0
     fit_features: np.ndarray | None = None
     kpool_limit: int = 0
+    owner: bool = True
+    full_window: bool = False
 
     @classmethod
-    def prepare(cls, inputs, extra, proposal, policy, config):
+    def prepare(cls, inputs, extra, proposal, policy, config, *, owner=True, full_window=False):
         capacity = policy.capacity
         if proposal is None:
             proposal = capacity
+        method = getattr(config, 'method', 'dspark')
+        dflash = method == 'dflash'
         # The common decode flag and KV bound are known only after the
         # gather. Send the leader's possible curves in the same collective:
         # mixed prefill, optional full graph, then the optional short path.
@@ -270,21 +278,33 @@ class DistributedVerification:
             modes.append((True, 0))
         if costs.kpool_limit:
             modes.append((costs.use_graphs, capacity + 1))
-        anchor = int(not config.dspark.sample_from_anchor)
-        queries = costs.dspark_query_times(inputs.seq_length.numel(), capacity, anchor)
-        if not inputs.is_decoding or inputs.is_dummy:
+        anchor = int(dflash or not config.dspark.sample_from_anchor)
+        batch = inputs.seq_length.numel()
+        queries = (costs.block_query_times(batch, capacity, anchor, method) if owner
+                   else [0] * ((capacity + 1) * (1 + int(costs.use_graphs))))
+        # Only the TP owner holds the conditional proposal and real scores.
+        # A full-window vote needs only the known valid prefix, without a
+        # device-to-host copy or a per-row probability fit.
+        decode = owner and inputs.is_decoding and not inputs.is_dummy
+        available = capacity
+        if decode:
+            available = extra.output_draft_token_ids.size(1)
+            if extra.mixed_draft_lengths:
+                common = getattr(extra, 'common_draft_length', 0)
+                if full_window and common:
+                    available = min(common, available)
+                else:
+                    available = int((extra.output_draft_token_ids >= 0).sum(-1).min().item())
+        if not decode or full_window:
             zeros = [0] * (capacity + 1)
-            return cls(extra, proposal, capacity, zeros, zeros * len(modes), queries, kpool_limit=costs.kpool_limit)
-        batch, width = extra.output_draft_token_ids.shape
-        available = width
-        if extra.mixed_draft_lengths:
-            available = int((extra.output_draft_token_ids >= 0).sum(-1).min().item())
+            return cls(extra, proposal, available, zeros, zeros * len(modes), queries, kpool_limit=costs.kpool_limit,
+                       owner=owner, full_window=full_window)
         expected = np.zeros(capacity + 1)
         expected[0] = batch
         fit_features = None
         if available:
             probs = extra.draft_features[:, :available].float().cpu().numpy()
-            if not config.dspark.enable_confidence_head:
+            if dflash or not config.dspark.enable_confidence_head:
                 # Retain local, unpadded log odds. Only expected token
                 # counts and costs participate in the DP exchange.
                 fit_features = probs
@@ -292,49 +312,37 @@ class DistributedVerification:
             expected[1:available + 1] = np.cumprod(probs, axis=1).sum(axis=0)
         # Target and context use local decode rows. The shared block
         # query is charged separately after resolving the global plan.
-        times = [costs.group_costs(batch, capacity, 0, 'dspark', anchor,
+        times = [costs.group_costs(batch, capacity, 0, method, anchor,
                                    graph=graph, all_fit_width=width)[:, batch] for graph, width in modes]
         latency = np.maximum(1, np.rint(np.concatenate(times) * 1e6)).astype(int).tolist()
         return cls(extra, proposal, available, np.rint(expected.cumsum() * 1e6).astype(int).tolist(),
                    latency, queries, fit_features=fit_features, kpool_limit=costs.kpool_limit)
 
     def values(self):
-        return [self.proposal, self.limit, *self.expected, *self.latency, *self.query_times]
+        return [self.proposal, self.limit, int(self.owner), int(self.full_window),
+                *self.expected, *self.latency, *self.query_times]
 
     def resolve(self, inputs, meta, gathered):
         """Update token counts before building DP metadata and graph
         padding."""
         votes = gathered.numpy()
         decoding = meta.is_decoding.bool().numpy()
-        active = ~meta.is_dummy.bool().numpy()
+        owners = votes[:, 2].astype(bool)
+        active = ~meta.is_dummy.bool().numpy() & owners
         real_decode = active & decoding
         batches = meta.batch_size.numpy()
         voters = real_decode if real_decode.any() else active
         leader = int((voters * batches).argmax())
         self.proposal = int(votes[leader, 0])
+        self.full_window = bool(votes[leader, 3])
         if real_decode.any():
-            end = int(votes[real_decode, 1].min()) + 1
-            expected = votes[real_decode, 2:2 + end].sum(axis=0)
-            size = len(self.expected)
-            start = 2 + size
-            all_decode = decoding.all()
-            graph = all_decode and len(self.query_times) > size
-            if all_decode:
-                if graph:
-                    start += size
-                # Both eager and graph decode use the common, unsliced
-                # KV upper bound. Mixed DP never takes the short path.
-                bounds = getattr(meta, 'max_kv_seqlen', None)
-                if self.kpool_limit and bounds is not None and 0 < int(bounds.max()) <= self.kpool_limit:
-                    start += size
-            # prepare_query pads to max(all batches), even during mixed
-            # prefill/decode. Use the same rank's timings on every peer.
-            query_start = 2 + size + len(self.latency) + (size if graph else 0)
-            query = votes[batches.argmax(), query_start + self.proposal]
-            if query < 0:
-                raise RuntimeError(f'Missing DSpark warmup for proposal length {self.proposal}.')
-            self.verified = int(np.argmax(expected / (votes[leader, start:start + end] + query)))
-        self.extra = self.extra.clone(draft_length=self.proposal)
+            limit = int(votes[real_decode, 1].min())
+            if self.full_window:
+                self.verified = min(self.proposal, limit)
+            else:
+                query_rank = int((batches * owners).argmax())
+                self.verified = self._adaptive_length(meta, votes, real_decode, leader, query_rank, limit)
+        self.extra = self.extra.clone(draft_length=self.proposal, proposal=self.extra.proposal)
         if inputs.is_decoding:
             from .verification import select_verification_inputs
             inputs, self.extra = select_verification_inputs(inputs, self.extra, self.verified)
@@ -342,3 +350,29 @@ class DistributedVerification:
         meta.num_tokens = counts
         meta.draft_num_tokens = counts
         return inputs
+
+    def _adaptive_length(self, meta, votes, real_decode, leader, query_rank, limit):
+        # The busiest decode owner chooses the mode. Only participants
+        # requesting adaptive verification have scored their drafts. All
+        # active replicas constrain the legal prefix, including full votes.
+        size = len(self.expected)
+        end = limit + 1
+        expected = votes[real_decode & (votes[:, 3] == 0), 4:4 + end].sum(axis=0)
+        start = 4 + size
+        all_decode = meta.is_decoding.bool().all().item()
+        graph = all_decode and len(self.query_times) > size
+        if all_decode:
+            if graph:
+                start += size
+            # Both eager and graph decode use the common, unsliced KV
+            # upper bound. Mixed DP never takes the short path.
+            bounds = getattr(meta, 'max_kv_seqlen', None)
+            if self.kpool_limit and bounds is not None and 0 < int(bounds.max()) <= self.kpool_limit:
+                start += size
+        # prepare_query pads to max(all batches), even during mixed
+        # prefill/decode. Use the same rank's timings on every peer.
+        query_start = 4 + size + len(self.latency) + (size if graph else 0)
+        query = votes[query_rank, query_start + self.proposal]
+        if query < 0:
+            raise RuntimeError(f'Missing block draft warmup for proposal length {self.proposal}.')
+        return int(np.argmax(expected / (votes[leader, start:start + end] + query)))

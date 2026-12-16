@@ -519,6 +519,7 @@ class BaseModelAgent:
         self.agent_strategy = self.strategy_factory.build_model_agent_strategy()
         self.sampling_strategy = self.strategy_factory.build_sampling_strategy()
         self.auto_k = getattr(specdecode_config, 'auto_k', False)
+        self._align_profiled_dp = bool(self.dist_config.dp > 1 and getattr(specdecode_config, 'auto_k_profile', None))
         self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
         self.dynamic_sd = getattr(specdecode_config, 'num_speculative_tokens_per_batch_size', None) is not None
         self.adaptive = (AdaptiveVerification(specdecode_config.num_speculative_tokens)
@@ -916,7 +917,7 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
-        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+        if getattr(self, '_align_profiled_dp', False) or (_envs.dp_prefill_period > 1 and self.dist_config.dp > 1):
             # Last nonempty collective, including when this reply only
             # reports connector progress. All-dummy polls leave it unchanged.
             output.dp_schedule_round = self._dp_schedule_round
@@ -1013,7 +1014,7 @@ class BaseModelAgent:
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
         trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
-        if _envs.dp_prefill_period > 1 or trace_admission:
+        if getattr(self, '_align_profiled_dp', False) or _envs.dp_prefill_period > 1 or trace_admission:
             # Alignment counts the same collective on every rank, including
             # locally dummy ranks. Rank zero can also trace a baseline run.
             self._dp_schedule_round += 1
@@ -1435,7 +1436,8 @@ class BaseModelAgent:
                 # A prefill can supply more candidates than the incumbent.
                 # Time adaptive verification over a complete shared prefix,
                 # never a short-row fallback or a transition from another K.
-                measure_step = (dp == 1 and not speculative_full_window and getattr(self, 'adaptive', None) is not None
+                measure_step = ((dp == 1 or getattr(self.spec_agent.specdecode_config, 'auto_k_profile', None))
+                                and not speculative_full_window and getattr(self, 'adaptive', None) is not None
                                 and 0 < speculative_k == extra_inputs.common_draft_length)
             else:
                 measure_step = available == speculative_k
@@ -1445,7 +1447,8 @@ class BaseModelAgent:
         limit = None
         if dp > 1 and getattr(self, 'adaptive', None) is not None:
             dp_verification = DistributedVerification.prepare(
-                inputs, extra_inputs, speculative_k, self.adaptive, self.spec_agent.specdecode_config)
+                inputs, extra_inputs, speculative_k, self.adaptive, self.spec_agent.specdecode_config,
+                owner=self.need_output, full_window=speculative_full_window)
         elif speculative_k is not None:
             # Only the next draft budget changes here. The current compact q
             # already owns its graph outputs and stays read-only until sampled.
@@ -1494,9 +1497,14 @@ class BaseModelAgent:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, dp_verification)
                 if inputs is not None:
                     extra_inputs = dp_verification.extra
-                    if not inputs.dp_meta.dp_is_decoding or speculative_k != dp_verification.proposal:
+                    # A different replica can win the collective. Never credit
+                    # its width, its verification mode, or a short refill to
+                    # the local scheduler's pending trial.
+                    if (not inputs.dp_meta.dp_is_decoding or speculative_k != dp_verification.proposal
+                            or speculative_full_window != dp_verification.full_window
+                            or (dp_verification.full_window and dp_verification.verified != speculative_k)):
                         timer = None
-                    if inputs.is_decoding and not inputs.is_dummy:
+                    if inputs.is_decoding and not inputs.is_dummy and not dp_verification.full_window:
                         lengths = np.full(inputs.seq_length.numel(), dp_verification.verified)
                         if dp_verification.verified:
                             fit_features = dp_verification.fit_features

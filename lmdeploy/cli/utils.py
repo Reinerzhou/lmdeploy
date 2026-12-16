@@ -940,7 +940,8 @@ class ArgumentHelper:
                                 help='Learn MTP, DSpark or DFlash2 draft and verification K from decode throughput.')
         spec_group.add_argument('--speculative-auto-k-profile', type=json.loads,
                                 help='Warm-start DSpark or DFlash2 Auto K and adaptive verification with '
-                                'JSON [[batch,K],...] points. Requires DP=EP=1 and a profile for dynamic DFlash2.')
+                                'JSON [[local_batch,K],...] points. Required for dynamic DFlash2. '
+                                'Supports DP=EP=1 or DFlash2 with DP4/EP8/TP2.')
         spec_group.add_argument('--speculative-verification-batch-sizes', type=json.loads, default=None,
                                 help='MTP or DSpark target verification buckets as JSON [[batch_upper_bound,K],...]. '
                                 'The last K also applies above the final bound.')

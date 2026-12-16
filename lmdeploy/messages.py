@@ -995,7 +995,8 @@ class SpeculativeConfig:
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
         auto_k_profile: Optional [batch, K] starting points for DSpark or DFlash2 Auto K
-            with adaptive verification on a single DP replica.
+            with adaptive verification. Batch sizes refer to the local attention replica.
+            Distributed profiles require DFlash2 with DP4/EP8/TP2.
         auto_k: Learn a shared MTP, DSpark or DFlash2 proposal and verification budget from decode throughput.
         num_speculative_tokens_per_batch_size: Dynamic SD proposal schedule as inclusive (start, end, K) ranges.
         enable_adaptive_verification: Choose each request's verification length from estimated acceptance and

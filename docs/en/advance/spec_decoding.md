@@ -291,10 +291,10 @@ the original implementation. Block size includes the anchor: 8 means 7 draft tok
 
 Choose the matching target/draft pair; the two GLM-5.3 variants are not interchangeable:
 
-| Target                  | DFlash2 draft                  | Parallelism                    | Prefix reuse                                 |
-| ----------------------- | ------------------------------ | ------------------------------ | -------------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
+| Target                  | DFlash2 draft                  | Parallelism                                 | Prefix reuse                                 |
+| ----------------------- | ------------------------------ | ------------------------------------------- | -------------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                                | Not supported                                |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2, DP4/EP4/TP1 or DP4/EP8/TP2 | Local and Mooncake Store prefill checkpoints |
 
 #### Dynamic DFlash2 drafting and verification
 
@@ -319,7 +319,22 @@ the shared target output head and scores each position conditional on its predec
 starting with the anchor. Adaptive verification can trim the proposal to a prefix and
 retain the corresponding conditional distributions. That prefix can be shorter than
 the smallest proposal length. Remove the last two lines of dynamic options to run
-fixed K=7. Dynamic DFlash2 requires DP=EP=DCP=1.
+fixed K=7. Keep DCP=1.
+
+For a compact FP8 Flash target and a BF16 DFlash2 draft on one eight-GPU node,
+you can also use four replicas with attention TP2 and EP8. Set
+`LMDEPLOY_DP_MASTER_ADDR=127.0.0.1` and `LMDEPLOY_DP_MASTER_PORT=9300`.
+Replace `--tp 4 --max-batch-size 128` with
+`--dp 4 --tp 2 --ep 8 --max-batch-size 32 --distributed-executor-backend ray`.
+Use a router to distribute requests across the four API ports. The batch sizes
+in a profile such as `[[1,7],[8,7],[16,5],[32,7]]` count local decode requests
+per replica. Tune these initial lengths on the actual deployment.
+
+Each attention group contributes one vote. The busiest decoding replica chooses
+the draft length and verification mode. Every replica uses the same verification
+width, limited by the shortest valid prefix across active replicas. Short prompt
+refills can share a forward step to reduce interruptions to decode graph replay.
+This may increase first-token latency. Other DP layouts support fixed K only.
 
 #### GLM-5.3
 
@@ -398,8 +413,8 @@ Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
 Upgrading from publication-v1 starts with a cold remote cache; old objects are
 not deleted or repaired, and producers and consumers should run the same protocol version.
 
-For DP/EP, use DP2/EP4/TP2 or DP4/EP4/TP1 and keep dense MLP TP equal to attention
-TP (`mlp_tp_size=2` or `1`, respectively). DCP must remain 1. PCG, prefill
+For DP/EP, use DP2/EP4/TP2, DP4/EP4/TP1 or DP4/EP8/TP2 and keep dense MLP TP equal
+to attention TP (`mlp_tp_size=2`, `1` or `2`, respectively). DCP must remain 1. PCG, prefill
 microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
 replacement are not supported. The sampling-policy and level-2 sleep restrictions
 above also apply to Flash; do not send a level-2 sleep request to this service.
