@@ -15,15 +15,32 @@ class DistGatherScalar:
         self.device = device
         self.group = group
 
-        self.all_vals = torch.tensor([val] * size, device=device)
-        self.worker = dist.all_gather_into_tensor(self.all_vals,
-                                                  self.all_vals.new_tensor([val]),
-                                                  group=group,
-                                                  async_op=True)
+        # Serialize this rank's metadata once, even when it includes the
+        # verification curves. The collective fills every output row.
+        local = torch.tensor([val], device=device)
+        self.all_vals = local.new_empty((size, *local.shape[1:]))
+        self.worker = dist.all_gather_into_tensor(self.all_vals, local, group=group, async_op=True)
 
     async def async_wait(self, timeout: float = 0.001):
-        while not self.worker.is_completed():
-            await asyncio.sleep(timeout)
+        if not self.worker.is_completed():
+            future = None
+            if self.device == 'cpu' and dist.get_backend(self.group) == 'gloo':
+                try:
+                    future = self.worker.get_future()
+                except (NotImplementedError, RuntimeError):
+                    # Older Gloo work handles may only support polling.
+                    pass
+            if future is not None:
+                # Let the Gloo thread wake this loop as soon as the EP
+                # metadata arrives. Do not block other async model work.
+                loop = asyncio.get_running_loop()
+                ready = asyncio.Event()
+                future.then(lambda _: loop.call_soon_threadsafe(ready.set))
+                await ready.wait()
+            else:
+                while not self.worker.is_completed():
+                    await asyncio.sleep(timeout)
+        # Preserve the collective's error, including failed futures.
         self.worker.wait()
         return self.all_vals
 
