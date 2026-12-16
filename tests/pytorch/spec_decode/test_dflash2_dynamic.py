@@ -14,7 +14,7 @@ from lmdeploy.pytorch.spec_decode.adaptive_verification import ForwardCosts
 from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalContext
 from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
-from lmdeploy.pytorch.spec_decode.verification import select_verification_inputs
+from lmdeploy.pytorch.spec_decode.verification import AutoSpeculativePolicy, select_verification_inputs
 from lmdeploy.pytorch.spec_decode.verification_groups import merge_verification_groups
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import (
     ARSpecExtraInputs,
@@ -37,6 +37,26 @@ def test_dynamic_block_includes_anchor():
     with pytest.raises(ValueError, match='DFlash2'):
         SpeculativeConfig('dflash', auto_k=True)
     assert SpeculativeConfig('dflash', dflash_block_size=8).num_speculative_tokens == 7
+
+
+@pytest.mark.parametrize('rows,committed,steps', [(1, 6, 256), (2, 6, 128), (3, 6, 128), (4, 6, 64),
+                                                 (1, 3, 64), (128, 6, 64)])
+def test_productive_blocks_probe_by_row_support(rows, committed, steps):
+    policy = AutoSpeculativePolicy(7, [(1, 7), (64, 5), (128, 7)], dflash=True)
+    for _ in range(steps):
+        assert policy.select_step(rows) == (7, True)
+        policy.observe(torch.ones(rows, committed), None, 1., proposal_k=7)
+    assert policy.select_step(rows) == (7, False)
+    assert policy.trials[rows].threshold == pytest.approx(committed * 1.03)
+
+
+def test_recent_rejections_end_low_load_hold():
+    policy = AutoSpeculativePolicy(7, [(1, 7), (64, 5)], dflash=True)
+    for n in (8, 8, 2):
+        for _ in range(64):
+            assert policy.select_step(1) == (7, True)
+            policy.observe(torch.ones(1, n), None, 1., proposal_k=7)
+    assert policy.select_step(1) == (7, False)
 
 
 def _extra(rows, k):

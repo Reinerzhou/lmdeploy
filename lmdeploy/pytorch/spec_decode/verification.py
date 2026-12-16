@@ -117,11 +117,14 @@ class _ProfileTrial:
     fallback: tuple[int, bool] | None = None
     losses: int = 0
     skip_windows: int = 0
+    baseline_windows: int = 1
+    window_tokens: float = 0.
 
     def _reset_samples(self):
         self.probe = None
         self.block = _WidthSample()
         self.baseline = _WidthSample()
+        self.window_tokens = 0.
         self.rates.clear()
         self.confirming = False
         self.dispatches = 0
@@ -148,9 +151,10 @@ class _ProfileTrial:
             self._reset_samples()
             return
         rates = sorted(self.rates)
-        self.lower_bound = min(.97 * mean, rates[3])
+        quartile = len(rates) // 4
+        self.lower_bound = min(.97 * mean, rates[quartile - 1])
         self.required_rate = 1.03 * mean
-        self.threshold = max(self.required_rate, rates[-4])
+        self.threshold = max(self.required_rate, rates[-quartile])
         current, full = self.incumbent
         k = self.alternatives[self.cursor % len(self.alternatives)]
         self.probe = (k, not full if k == current else True)
@@ -203,6 +207,7 @@ class _ProfileTrial:
         if self.probe is None:
             self.rates.append(rate)
             self.baseline.tokens += block.tokens
+            self.window_tokens += block.tokens
             self.baseline.milliseconds += block.milliseconds
             if self.fallback is not None and len(self.rates) == 4:
                 # A lucky streak can outlast two blocks. Recheck the new mode
@@ -211,8 +216,16 @@ class _ProfileTrial:
                     self._reject()
                 else:
                     self.fallback = None
-            elif len(self.rates) == 16:
-                self._start_probe()
+            elif len(self.rates) % 16 == 0:
+                # A few easy tokens on a single request can promote a
+                # slower mode. Collect more evidence only while the full
+                # draft is productive. Keep the usual cadence on rejection.
+                capacity = self.alternatives[0]
+                productive = (self.incumbent == (capacity, True)
+                              and self.window_tokens >= 64 * (1 + capacity / 2))
+                self.window_tokens = 0.
+                if not productive or len(self.rates) >= 16 * self.baseline_windows:
+                    self._start_probe()
         elif rate <= self.threshold:
             self._reject()
         elif self.confirming:
@@ -244,8 +257,9 @@ class AutoSpeculativePolicy:
     """Compare committed tokens per millisecond at a similar active batch
     size."""
 
-    def __init__(self, capacity: int, profile: list[tuple[int, int]] | None = None):
+    def __init__(self, capacity: int, profile: list[tuple[int, int]] | None = None, *, dflash: bool = False):
         self.profile = profile
+        self.dflash = dflash
         self.trials: dict[int, _ProfileTrial] = {}
         self.candidates = (profiled_draft_lengths(capacity, profile) if profile else auto_k_candidates(capacity))
         self.samples: dict[int, dict[int, _WidthSample]] = {}
@@ -275,7 +289,11 @@ class AutoSpeculativePolicy:
             if point >= 128 and point & (point - 1) == 0 and 7 * point <= 8 * bucket <= 8 * point:
                 key = point
             if key not in self.trials:
-                self.trials[key] = _ProfileTrial((k, True), self.candidates)
+                # DFlash2's conditional block selection is particularly
+                # noisy with very few rows. Aim for 256 row observations
+                # before probing a productive full block, at most 4 windows.
+                windows = (4 + bucket - 1) // bucket if self.dflash else 1
+                self.trials[key] = _ProfileTrial((k, True), self.candidates, baseline_windows=windows)
             self.trials[bucket] = self.trials[key]
         return self.trials[bucket].select()
 

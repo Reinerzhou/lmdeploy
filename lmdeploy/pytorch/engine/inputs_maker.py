@@ -824,7 +824,9 @@ class InputsMakerAsync:
         self.config = config
         self.spec_decoding = config.spec_decoding
         if config.auto_k_capacity is not None:
-            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity, config.auto_k_profile)
+            spec = getattr(executor, 'specdecode_config', None)
+            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity, config.auto_k_profile,
+                                                         dflash=getattr(spec, 'method', None) == 'dflash')
         self.kernel_blocks_per_kv = config.block_size // config.kernel_block_size
         self.kernel_block_arange = torch.arange(self.kernel_blocks_per_kv, dtype=self.torch_int_dtype)
 
