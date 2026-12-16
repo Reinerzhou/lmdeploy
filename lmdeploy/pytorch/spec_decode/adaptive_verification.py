@@ -132,6 +132,8 @@ class ForwardCosts:
                 draft = curve(self.context, k + 1)
                 if next_k:
                     draft = draft + curve(self.draft, next_k + anchor_extra, replay=True)
+                    if method == 'dflash':
+                        draft = draft + curve(self.projection, next_k + anchor_extra, replay=True)
             else:
                 draft = curve(self.draft, k + 1, replay=True)
                 if next_k:

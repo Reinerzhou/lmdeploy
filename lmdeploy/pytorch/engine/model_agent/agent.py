@@ -1447,7 +1447,9 @@ class BaseModelAgent:
             dp_verification = DistributedVerification.prepare(
                 inputs, extra_inputs, speculative_k, self.adaptive, self.spec_agent.specdecode_config)
         elif speculative_k is not None:
-            extra_inputs = extra_inputs.clone(draft_length=speculative_k)
+            # Only the next draft budget changes here. The current compact q
+            # already owns its graph outputs and stays read-only until sampled.
+            extra_inputs = extra_inputs.clone(draft_length=speculative_k, proposal=extra_inputs.proposal)
             limit = speculative_k
         # All TP ranks know the minimum valid prefix from the merge shapes.
         # A new prefill may carry more drafts than ongoing decodes. If every
@@ -1459,7 +1461,8 @@ class BaseModelAgent:
             batch = inputs.seq_length.numel()
             next_k = (speculative_k if speculative_k is not None else
                       self.draft_policy.select(batch) if self.draft_policy else self.spec_agent.num_spec_tokens)
-            extra_inputs = extra_inputs.clone(draft_length=next_k)
+            if speculative_k is None:
+                extra_inputs = extra_inputs.clone(draft_length=next_k)
             lengths, fit_features = self._verification_lengths(inputs, extra_inputs, next_k, need_broadcast_next)
             distinct = np.unique(lengths)
             # Adaptive prefixes may be shorter than the proposal. If a new

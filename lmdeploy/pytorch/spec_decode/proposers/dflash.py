@@ -308,6 +308,34 @@ class DFlash(BaseSpecProposer):
         context_inputs, target_hidden, _, _ = self._prepare_context_materialization(model_inputs, extra_inputs)
         self._materialize_context(context_inputs, target_hidden, cache_engine)
 
+    def _project_masks(self, hidden_states, batch, length):
+        """Project only the mask positions, excluding the anchor of each
+        block."""
+        width = hidden_states.size(-1)
+        masks = hidden_states.reshape(batch, length + 1, width)[:, 1:].reshape(1, batch * length, width)
+        with record_function('dflash_shared_head'):
+            logits = self.get_logits(masks)[0]
+        return masks.view(batch, length, width), logits.reshape(batch, length, -1)
+
+    def profile_head(self, hidden_states, batch, length):
+        """Time the shared head and owner-only selection outside the draft
+        graph."""
+        from ..adaptive_verification import profile_forward
+
+        owner = get_tp_world_rank('attn')[1] == 0
+        anchors = hidden_states.new_zeros(batch, dtype=torch.long)
+        temperature = hidden_states.new_ones(batch, dtype=torch.float32)
+        greedy = hidden_states.new_ones(batch, dtype=torch.bool)
+
+        def project():
+            # The projection contains TP collectives even on non-owner ranks.
+            masks, logits = self._project_masks(hidden_states, batch, length)
+            if owner:
+                self._draft_model().select_proposal(masks, logits, anchors, temperature, greedy, anchors, anchors)
+
+        project()
+        return profile_forward(project)
+
     async def propose_block(
         self,
         model_inputs: ModelInputs,
@@ -340,22 +368,14 @@ class DFlash(BaseSpecProposer):
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         with record_function('dflash_query_forward'):
             outputs = self._forward(query_inputs, cache_engine=cache_engine)
-        hidden_states = outputs['hidden_states']
-        if hidden_states.dim() == 3:
-            hidden_states = hidden_states[0]
-
         batch_size = query_inputs.seq_length.numel()
-        hidden_size = hidden_states.size(-1)
-        mask_hidden_states = hidden_states.reshape(batch_size, query_len, hidden_size)[:, 1:].reshape(
-            1, batch_size * length, hidden_size)
-        with record_function('dflash_shared_head'):
-            logits = self.get_logits(mask_hidden_states)[0]
+        mask_hidden_states, logits = self._project_masks(outputs['hidden_states'], batch_size, length)
         # All participants finish the shared head before discarding padding.
         # Inactive ranks never consume sampling policies or publish q.
         if not active:
             return extra_inputs.next_token_ids.new_zeros(local_batch, length)
-        mask_hidden_states = mask_hidden_states.reshape(batch_size, length, hidden_size)[:local_batch]
-        logits = logits.reshape(batch_size, length, -1)[:local_batch]
+        mask_hidden_states = mask_hidden_states[:local_batch]
+        logits = logits[:local_batch]
         batch_size = local_batch
         draft_model = self._draft_model()
         if hasattr(draft_model, 'select_proposal'):

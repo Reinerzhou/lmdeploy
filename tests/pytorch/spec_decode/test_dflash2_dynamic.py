@@ -92,8 +92,8 @@ def test_dflash_warmup_and_costs_include_anchor():
     assert [(case.batch_size, case.max_q_seqlen) for case in plan.cases if case.is_decoding] == [
         (b, k + 1) for b in [1, 4] for k in (7, 5, 3)]
     costs = ForwardCosts(target={(1, n): 2 for n in range(1, 9)}, context={(1, n): n for n in range(1, 9)},
-                         draft={(1, n): 3 * n for n in (4, 6, 8)})
-    assert costs.group_costs(1, 7, 5, 'dflash', 1)[2, 1] == 2 + 3 + 18
+                         draft={(1, n): 3 * n for n in (4, 6, 8)}, projection={(1, n): n for n in (4, 6, 8)})
+    assert costs.group_costs(1, 7, 5, 'dflash', 1)[2, 1] == 2 + 3 + 18 + 6
 
 
 def _selector(adaptive, device='cpu'):
@@ -114,7 +114,9 @@ def test_variable_width_proposal(monkeypatch, k, rank):
     proposer.adaptive_verification = True
     torch.manual_seed(4)
     selector = _selector(True)
-    proposer.model = SimpleNamespace(select_proposal=selector.select)
+    # Exercise real candidate selection on CPU with its reference RNG.
+    # The captured GPU test below uses the production stateless RNG path.
+    proposer.model = SimpleNamespace(select_proposal=lambda *args: selector.select(*args[:5]))
     inputs = make_dummy_inputs(2, 4, True)
     inputs.is_dummy = False
     inputs.history_lengths[:] = torch.tensor([16, 9])
@@ -133,6 +135,9 @@ def test_variable_width_proposal(monkeypatch, k, rank):
     proposer._forward = forward
     proposer.get_logits = lambda value: logits
     proposer._materialize_context = lambda *a: None
+    monkeypatch.setattr('lmdeploy.pytorch.spec_decode.adaptive_verification.profile_forward',
+                        lambda fn: 1.5 if fn() is None else 0.)
+    assert proposer.profile_head(hidden, 2, k) == 1.5
     result = asyncio.run(proposer.propose(inputs, extra, sampling, ProposalContext(object(), k)))
     assert result.output_draft_token_ids.shape == result.draft_features.shape == (2, k)
     if rank:

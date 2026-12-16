@@ -741,13 +741,17 @@ class SpecModelAgent(BaseSpecModelAgent):
                     self._build_warmup_dp_meta(inputs)
                     forward_inputs = self.proposer.prepare_warmup_forward(inputs, cache_engine)
                     if forward_inputs is not None:
-                        self._forward_impl(forward_inputs)
+                        out = self._forward_impl(forward_inputs)
                         if adaptive and case.is_decoding:
                             self.profile_costs[case.batch_size, case.max_q_seqlen] = profile_forward(
                                 lambda: self._forward_impl(forward_inputs))
+                            if self.method == 'dflash':
+                                self.projection_costs[case.batch_size, case.max_q_seqlen] = self.proposer.profile_head(
+                                    out['hidden_states'], case.batch_size, case.max_q_seqlen - 1)
                             if profile_mixed:
                                 mixed = warmup_mixed_forward(self._forward_impl, forward_inputs)
                                 self.mixed_profile_costs[case.batch_size, case.max_q_seqlen] = profile_forward(mixed)
+                        del out
                     torch.cuda.synchronize()
                 return
 
