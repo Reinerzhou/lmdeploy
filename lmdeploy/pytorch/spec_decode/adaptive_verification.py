@@ -53,6 +53,7 @@ class ForwardCosts:
     kpool_limit: int = 0
     mixed_target: dict = field(default_factory=dict)
     mixed_draft: dict = field(default_factory=dict)
+    local_draft_head: bool = False
 
     _tables: dict = field(default_factory=dict, init=False, repr=False)
     _queries: dict = field(default_factory=dict, init=False, repr=False)
@@ -60,7 +61,7 @@ class ForwardCosts:
     def block_query_times(self, batch, capacity, anchor_extra, method):
         """Time one padded block query, including the shared head for
         DFlash2."""
-        key = (batch, capacity, anchor_extra, self.use_graphs, method)
+        key = (batch, capacity, anchor_extra, self.use_graphs, method, self.local_draft_head)
         if key not in self._queries:
             # Widths not warmed by Auto K cannot be selected. Keep a fixed
             # vector size across ranks, including prefill and dummy ranks.
@@ -76,7 +77,8 @@ class ForwardCosts:
                     # outside the draft transformer. DSpark includes its head.
                     projection = ([self.projection[b, width] for b in rows] if method == 'dflash'
                                   else [0.] * len(rows))
-                    replay[k] = round((times[idx] + projection[idx]) * 1e6)
+                    head = np.interp(batch, rows, projection) if self.local_draft_head else projection[idx]
+                    replay[k] = round((times[idx] + head) * 1e6)
                     if self.mixed_draft:
                         times = [self.mixed_draft[b, width] for b in rows]
                     eager[k] = round(np.interp(batch, rows, np.add(times, projection)) * 1e6)
@@ -331,17 +333,18 @@ class DistributedVerification:
         active = ~meta.is_dummy.bool().numpy() & owners
         real_decode = active & decoding
         batches = meta.batch_size.numpy()
-        voters = real_decode if real_decode.any() else active
+        has_decode = real_decode.any()
+        voters = real_decode if has_decode else active
         leader = int((voters * batches).argmax())
         self.proposal = int(votes[leader, 0])
         self.full_window = bool(votes[leader, 3])
-        if real_decode.any():
-            limit = int(votes[real_decode, 1].min())
+        if has_decode:
+            self.limit = int(votes[real_decode, 1].min())
             if self.full_window:
-                self.verified = min(self.proposal, limit)
+                self.verified = min(self.proposal, self.limit)
             else:
                 query_rank = int((batches * owners).argmax())
-                self.verified = self._adaptive_length(meta, votes, real_decode, leader, query_rank, limit)
+                self.verified = self._adaptive_length(meta, votes, real_decode, leader, query_rank, self.limit)
         self.extra = self.extra.clone(draft_length=self.proposal, proposal=self.extra.proposal)
         if inputs.is_decoding:
             from .verification import select_verification_inputs

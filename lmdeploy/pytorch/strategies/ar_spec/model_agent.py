@@ -236,6 +236,10 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         """Slice outputs."""
         target_logits = model_outputs['logits'][0]
         return extra_inputs.clone(
+            # The selector already detached q from its replay buffers.
+            # Verification only reads this prefix and clears the reference
+            # on consumption. Avoid cloning all its tensors a second time.
+            proposal=extra_inputs.proposal,
             target_hidden_states=model_outputs.get('hidden_states'),
             target_position_ids=model_outputs.get('position_ids', None),
             target_inputs_embeds=model_outputs.get('target_inputs_embeds', None),

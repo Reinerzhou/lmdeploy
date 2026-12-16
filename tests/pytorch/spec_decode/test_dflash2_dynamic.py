@@ -90,6 +90,26 @@ def test_reindex_and_slice_keep_conditional_q(left, right):
     assert current.proposal.selected_ids.size(1) == max(left, right)
 
 
+@pytest.mark.parametrize('k', [0, 5, 7])
+def test_verification_views_read_owned_proposal_without_recopying(k, monkeypatch):
+    extra = _extra([4, 2], 7)
+    saved = extra.proposal.clone()
+    inputs = make_dummy_inputs(2, 8, True)
+    monkeypatch.setattr(CandidateProposal, 'clone', lambda self: pytest.fail('proposal was copied'))
+    model_inputs, view = select_verification_inputs(inputs, extra, k)
+    logits = torch.randn(1, 2 * (k + 1), 16)
+    strategy = ARSpecModelAgentStrategy.__new__(ARSpecModelAgentStrategy)
+    sliced = strategy.slice_extra_inputs(view, model_inputs, dict(logits=logits))
+    assert sliced is not view and sliced.proposal is view.proposal
+    assert sliced.target_logits.shape == logits.shape[1:] and view.target_logits is None
+    assert sliced.proposal.selected_ids.shape == (2, k)
+    sliced.proposal.dense(16)
+    consumed = sliced.clone(proposal=None)
+    assert consumed.proposal is None
+    torch.testing.assert_close(extra.proposal.selected_ids, saved.selected_ids)
+    torch.testing.assert_close(extra.proposal.candidate_probs, saved.candidate_probs)
+
+
 def test_grouped_verification_restores_fresh_proposals():
     results = []
     for rows, width in [([2], 1), ([1, 3], 4)]:

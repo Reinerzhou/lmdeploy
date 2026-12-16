@@ -168,9 +168,20 @@ def _dp_worker(rank, rendezvous, tp, width, world=4):
 
             def shared_head(hidden):
                 calls.append('head')
-                return head(hidden)
+                if world == 8:
+                    assert hidden.shape == (1, (batch if active else 1) * length, 8)
+                gathered = head(hidden)
+                torch.testing.assert_close(gathered, F.linear(hidden, weight)[..., :11])
+                return gathered
 
-            proposer.target_model = SimpleNamespace(get_logits=shared_head)
+            proposer.target_model = SimpleNamespace(get_logits=shared_head, lm_head=head)
+            proposer.specdecode_config.dist_config = cfg
+            proposer.local_draft_head = proposer._has_local_dflash2_head()
+            assert proposer.local_draft_head == (world == 8)
+            if world == 8:
+                head.tp_group = dist.group.WORLD
+                assert not proposer._has_local_dflash2_head()
+                head.tp_group = group.gpu_group
             def materialize(inputs, hidden, cache):
                 from lmdeploy.pytorch.spec_decode.block_parallel import context_inputs
                 assert context_inputs(inputs).dp_meta is None and inputs.state_offsets is None
@@ -253,7 +264,8 @@ def _dp_worker(rank, rendezvous, tp, width, world=4):
                     assert query.is_decoding  # local FA3 block attention, not global target phase
                     real = batch if active else 0
                     assert not query.block_offsets[real:].count_nonzero()
-                    return dict(hidden_states=torch.ones(1, query.input_ids.numel(), 8))
+                    hidden = torch.arange(query.input_ids.numel() * 8).view(1, -1, 8).float() / 128
+                    return dict(hidden_states=hidden)
                 proposer._forward = forward
                 calls.clear()
                 budget = verification.proposal if verification is not None else None
@@ -272,6 +284,18 @@ def _dp_worker(rank, rendezvous, tp, width, world=4):
                 if output.proposal is not None:
                     assert output.proposal.valid.all()
                     assert output.proposal.sequence_ids.tolist() == list(range(batch))
+                    if world == 8:
+                        # Unpadded, unsharded reference with distinct masks
+                        # for each row. The proposal and q must both match.
+                        masks = torch.arange(batch * (length + 1) * 8).view(batch, -1, 8).float()[:, 1:] / 128
+                        logits = F.linear(masks, weight)[..., :11]
+                        ref = selector.select(masks, logits, extra.next_token_ids,
+                                              torch.ones(batch), torch.ones(batch, dtype=torch.bool))
+                        torch.testing.assert_close(output.output_draft_token_ids, ref[0])
+                        torch.testing.assert_close(output.proposal.candidate_ids, ref[1])
+                        torch.testing.assert_close(output.proposal.candidate_probs, ref[2])
+                        if verification is not None:
+                            torch.testing.assert_close(output.draft_features, ref[3])
                 assert original_meta.dp_batches == [2] * tp + [1] * (world - tp)
     finally:
         dist.destroy_process_group()

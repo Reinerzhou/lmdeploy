@@ -45,6 +45,12 @@ def test_head_and_anchor_charged_at_padded_query_batch():
     eager, replay = torch.tensor(costs.block_query_times(2, 7, 1, 'dflash')).view(2, 8)
     assert eager.tolist() == [0, -1, -1, -1, -1, 7000000, -1, 7000000]
     assert replay.tolist() == [0, -1, -1, -1, -1, 10000000, -1, 10000000]
+    # The local TP projection sees two real rows while the transformer
+    # still replays its four-row graph. Mixed eager cost is unchanged.
+    costs.local_draft_head = True
+    local, smaller = torch.tensor(costs.block_query_times(2, 7, 1, 'dflash')).view(2, 8)
+    torch.testing.assert_close(eager, local)
+    assert smaller.tolist() == [0, -1, -1, -1, -1, 9000000, -1, 9000000]
 
 
 @pytest.mark.parametrize('full,score,want', [(True, -40., 5), (False, -40., 0), (False, 40., 5)])
@@ -83,7 +89,7 @@ def test_shared_prefix_constrained_by_other_replica(full, score, want, prefill):
                                max_kv_seqlen=torch.full((8,), 256))
         old = step.extra.proposal
         out = step.resolve(view, meta, gathered)
-        assert step.proposal == 7 and step.verified == want and step.full_window is full
+        assert step.proposal == 7 and step.limit == 5 and step.verified == want and step.full_window is full
         assert step.extra.draft_length == 7
         assert meta.num_tokens.tolist() == [b * (1 + want if v.is_decoding else 8) for b, v in zip(batches, views)]
         torch.testing.assert_close(meta.num_tokens, meta.draft_num_tokens)
@@ -96,15 +102,19 @@ def test_shared_prefix_constrained_by_other_replica(full, score, want, prefill):
             assert old.selected_ids.size(1) == 7
 
 
-@pytest.mark.parametrize('local,leader,prefill,measured', [
-    ((7, True), (7, True), False, True),
-    ((7, False), (7, False), False, True),
-    ((7, True), (7, False), False, False),
-    ((7, False), (7, True), False, False),
-    ((7, True), (5, True), False, False),
-    ((7, False), (7, False), True, False),
+@pytest.mark.parametrize('local,leader,case,measured', [
+    ((7, True), (7, True), 'normal', True),
+    ((7, False), (7, False), 'normal', True),
+    ((7, True), (7, False), 'normal', False),
+    ((7, False), (7, True), 'normal', False),
+    ((7, True), (5, True), 'normal', False),
+    ((5, False), (5, False), 'reindex', False),
+    ((7, False), (7, False), 'prefill', False),
+    ((7, True), (7, True), 'short_peer', False),
+    ((7, False), (7, False), 'short_peer', False),
+    ((7, False), (7, False), 'low_score', True),
 ])
-def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, prefill, measured):
+def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, case, measured):
     from lmdeploy.pytorch.engine.model_agent import agent as worker
 
     ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=4, attn_tp=2))
@@ -119,12 +129,23 @@ def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, prefill, m
     cfg = SimpleNamespace(method='dflash', auto_k_profile=[(1, 7), (4, 5)])
     agent.spec_agent = SimpleNamespace(specdecode_config=cfg)
     view, extra = _decode(1)
-    extra.draft_features.fill_(40.)
+    prefill = case == 'prefill'
+    score = -40. if case == 'low_score' else 40.
+    if case == 'reindex':
+        # A reindex dropped every shorter row, so the actual valid
+        # prefix is wider than the historical lower bound after a merge.
+        extra.mixed_draft_lengths = True
+        extra.common_draft_length = 5
+    extra.draft_features.fill_(score)
     agent._get_inputs_from_delta = Mock(return_value=(view, extra, Mock(), Mock()))
 
     async def gather(inputs, step):
         other, drafts = _decode(2)
-        drafts.draft_features.fill_(40.)
+        drafts.draft_features.fill_(score)
+        if case == 'short_peer':
+            drafts.output_draft_token_ids[:, 5:] = -1
+            drafts.mixed_draft_lengths = True
+            drafts.common_draft_length = 5
         peer = DistributedVerification.prepare(other, drafts, leader[0], agent.adaptive, cfg, full_window=leader[1])
         meta = SimpleNamespace(is_dummy=torch.tensor([0, 0, 0]), is_decoding=torch.tensor([1, 1, int(not prefill)]),
                                batch_size=torch.tensor([1, 2, 1]), num_tokens=torch.tensor([8, 16, 8]))
@@ -134,14 +155,17 @@ def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, prefill, m
 
     agent._prepare_dp_v1 = gather
     agent._async_model_forward = AsyncMock(return_value={})
-    tokens = torch.zeros(1, 1 + leader[0], dtype=torch.long)
+    width = {'low_score': 0, 'short_peer': 5}.get(case, leader[0] if leader[1] else 7)
+    tokens = torch.zeros(1, 1 + width, dtype=torch.long)
     outputs = worker.BatchedOutputs(tokens, None)
     agent._generation_outputs = AsyncMock(return_value=(view, extra, Mock(), None, tokens[:, 0], outputs, None))
     agent._push_output = Mock()
     asyncio.run(agent._async_step(None, delta=Mock(), speculative_k=local[0], speculative_full_window=local[1]))
     assert outputs.spec_decode_ms is (timer.return_value if measured else None)
     assert (outputs.verified_lengths is None) == leader[1]
-    assert agent.adaptive.steps == int(not leader[1] and not local[1])
+    if not leader[1]:
+        assert outputs.verified_lengths.item() == width
+    assert agent.adaptive.steps == int(not leader[1] and not local[1] and case != 'low_score')
 
 
 @pytest.mark.parametrize('active,start,turns', [(1, 1, 0), (3, 5, 3), (7, 8, 0), (15, 11, 1),

@@ -748,6 +748,8 @@ class BaseModelAgent:
                 self.adaptive.costs.draft = self.spec_agent.profile_costs
                 if dp > 1:
                     self.adaptive.costs.mixed_draft = self.spec_agent.mixed_profile_costs
+                    proposer = getattr(self.spec_agent, 'proposer', None)
+                    self.adaptive.costs.local_draft_head = getattr(proposer, 'local_draft_head', False)
                 self.adaptive.costs.context = self.spec_agent.context_costs
                 self.adaptive.costs.projection = self.spec_agent.projection_costs
         elapsed_seconds = time.perf_counter() - warmup_start
@@ -1502,7 +1504,7 @@ class BaseModelAgent:
                     # the local scheduler's pending trial.
                     if (not inputs.dp_meta.dp_is_decoding or speculative_k != dp_verification.proposal
                             or speculative_full_window != dp_verification.full_window
-                            or (dp_verification.full_window and dp_verification.verified != speculative_k)):
+                            or not dp_verification.verified <= dp_verification.proposal <= dp_verification.limit):
                         timer = None
                     if inputs.is_decoding and not inputs.is_dummy and not dp_verification.full_window:
                         lengths = np.full(inputs.seq_length.numel(), dp_verification.verified)
