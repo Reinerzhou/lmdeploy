@@ -296,6 +296,31 @@ Choose the matching target/draft pair; the two GLM-5.3 variants are not intercha
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
 
+#### Dynamic DFlash2 drafting and verification
+
+TP deployments can use Auto K and Adaptive Verification together with DFlash2.
+This example uses a `DFlash2DraftModel` inference directory with block size 8,
+so each block can propose up to seven tokens. Use the paired inference config and
+weights for your target. The indices in `dflash_config.target_layer_ids` are zero-based.
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 \
+  --speculative-auto-k --enable-adaptive-verification \
+  --speculative-auto-k-profile '[[1,7],[32,7],[64,5],[128,3]]'
+```
+
+The example points set starting lengths and determine which draft shapes to warm up.
+The scheduler chooses an initial length based on active decode rows and compares
+measured committed tokens per row per millisecond. DFlash2 obtains candidates from
+the shared target output head and scores each position conditional on its predecessor,
+starting with the anchor. Adaptive verification can trim the proposal to a prefix and
+retain the corresponding conditional distributions. That prefix can be shorter than
+the smallest proposal length. Remove the last two lines of dynamic options to run
+fixed K=7. Dynamic DFlash2 requires DP=EP=DCP=1.
+
 #### GLM-5.3
 
 Use **zai-org/GLM-5.3** revision

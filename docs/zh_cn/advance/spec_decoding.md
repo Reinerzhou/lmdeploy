@@ -369,6 +369,28 @@ if __name__ == '__main__':
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
 
+#### DFlash2 动态草稿与验证
+
+在 TP 服务上，DFlash2 支持同时使用 Auto K 和 Adaptive Verification。
+例如，下面的草稿推理目录采用 `DFlash2DraftModel`，块大小为 8，
+每次最多提议 7 个 token。目录中的 `dflash_config.target_layer_ids`
+使用从 0 开始的主模型层号。使用和主模型配套的推理配置与权重。
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 \
+  --speculative-auto-k --enable-adaptive-verification \
+  --speculative-auto-k-profile '[[1,7],[32,7],[64,5],[128,3]]'
+```
+
+示例中的点只决定初始长度和要预热的草稿长度。调度器按活跃解码行数选择起点，
+使用实测的每行单位时间提交量比较不同长度。DFlash2 用主模型输出头生成候选，
+再根据锚点和前一个 token 计算条件概率。自适应验证可以只验证草稿的前缀，
+并保留该前缀对应的条件分布。验证长度可以小于最短的草稿候选长度。
+将最后两行动态选项一起移除即可使用固定 K=7。动态模式限 DP=EP=DCP=1。
+
 #### GLM-5.3
 
 使用 `zai-org/GLM-5.3`（revision
