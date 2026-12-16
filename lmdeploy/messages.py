@@ -1052,8 +1052,9 @@ class SpeculativeConfig:
                 and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1)):
             raise ValueError('Dynamic SD and adaptive verification require positive integer num_speculative_tokens.')
         if self.auto_k or has_schedule or dynamic or self.enable_adaptive_verification:
-            if self.method == 'dflash' and self.auto_k_profile is None:
-                raise ValueError('Dynamic DFlash2 requires Auto K, adaptive verification and auto_k_profile.')
+            if self.method == 'dflash' and (has_schedule or dynamic or (self.auto_k and self.auto_k_profile is None)):
+                raise ValueError('DFlash2 supports standalone adaptive verification or profiled Auto K with '
+                                 'adaptive verification, without a manual batch schedule.')
             if self.method not in ('dspark', 'dflash', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
                 raise ValueError('Batch-dependent speculation requires dspark, DFlash2 or an MTP method.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy

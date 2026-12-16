@@ -163,14 +163,15 @@ class AdaptiveVerification:
 
     def probabilities(self, features):
         score = self.slope * features + self.bias[:features.shape[1]]
-        return 1 / (1 + np.exp(-np.clip(score, -40, 40)))
+        return np.where(np.isfinite(features), 1 / (1 + np.exp(-np.clip(score, -40, 40))), 0.)
 
     def observe(self, features, verified, accepted):
         """Only the accepted prefix and its first rejection have observable
         labels."""
         position = np.arange(features.shape[1])
-        observed = (position < verified[:, None]) & (position <= accepted[:, None])
+        observed = (position < verified[:, None]) & (position <= accepted[:, None]) & np.isfinite(features)
         pred = self.probabilities(features)
+        features = np.where(observed, features, 0.)
         weight = observed * pred * (1 - pred)
         residual = observed * ((position < accepted[:, None]) - pred)
         stats = (weight * features**2, weight * features, weight, residual * features, residual, observed)

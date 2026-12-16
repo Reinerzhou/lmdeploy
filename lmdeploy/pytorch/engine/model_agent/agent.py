@@ -47,6 +47,7 @@ from lmdeploy.pytorch.spec_decode.adaptive_verification import (
     profile_forward,
     warmup_mixed_forward,
 )
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch, PackedVerification
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.spec_decode.verification import (
     BatchVerificationPolicy,
@@ -163,6 +164,7 @@ class BatchedOutputs:
     spec_decode_ms: float | _DecodeStepTimer | None = None
     measured_proposal_k: int | None = None
     verified_lengths: torch.Tensor | None = None
+    av_capacities: torch.Tensor | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -522,8 +524,11 @@ class BaseModelAgent:
         self._align_profiled_dp = bool(self.dist_config.dp > 1 and getattr(specdecode_config, 'auto_k_profile', None))
         self.draft_policy = BatchVerificationPolicy.from_config(specdecode_config, 'draft_batch_sizes')
         self.dynamic_sd = getattr(specdecode_config, 'num_speculative_tokens_per_batch_size', None) is not None
+        adaptive = getattr(specdecode_config, 'enable_adaptive_verification', False)
+        packed = adaptive and not self.auto_k and specdecode_config.method == 'dflash'
+        self.packed_verification = PackedVerification(specdecode_config.num_speculative_tokens + 1) if packed else None
         self.adaptive = (AdaptiveVerification(specdecode_config.num_speculative_tokens)
-                         if getattr(specdecode_config, 'enable_adaptive_verification', False) else None)
+                         if adaptive and not packed else None)
         self.verification_policy = (BatchVerificationPolicy.from_config(specdecode_config, 'verification_batch_sizes')
                                     or (None if self.dynamic_sd else self.draft_policy))
 
@@ -650,7 +655,8 @@ class BaseModelAgent:
     def _decode_warmup_variants(self):
         runner = self.patched_model
         backend = getattr(runner, 'backend_config', None)
-        if (getattr(self, 'adaptive', None) is not None and backend is not None
+        if ((getattr(self, 'adaptive', None) is not None or getattr(self, 'packed_verification', None) is not None)
+                and backend is not None
                 and backend.device_type == 'cuda' and backend.eager_mode):
             # Eager GLM still has two KPool paths even without graph capture.
             variants = getattr(runner.get_model(), 'get_decode_warmup_variants', None)
@@ -661,8 +667,9 @@ class BaseModelAgent:
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
+        packed = getattr(self, 'packed_verification', None)
         if skip_warmup:
-            if getattr(self, 'adaptive', None) is not None:
+            if getattr(self, 'adaptive', None) is not None or packed is not None:
                 raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
@@ -685,7 +692,7 @@ class BaseModelAgent:
 
             # warmup decoding(with cuda graph)
             capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
-            if not capture_batch_sizes and getattr(self, 'adaptive', None) is not None:
+            if not capture_batch_sizes and (getattr(self, 'adaptive', None) is not None or packed is not None):
                 capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
             if self.cache_config.role == EngineRole.Prefill:
@@ -695,6 +702,9 @@ class BaseModelAgent:
                 backend = getattr(self.patched_model, 'backend_config', None)
                 graphs = backend is not None and backend.device_type == 'cuda' and not backend.eager_mode
                 self.adaptive.costs = ForwardCosts(use_graphs=graphs)
+            if packed is not None:
+                packed.warmup_target(self, capture_batch_sizes)
+                capture_batch_sizes = []
             for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
@@ -744,6 +754,11 @@ class BaseModelAgent:
 
             # warmup draft model
             self.spec_agent.warmup(max_batches, self.model_config)
+            if packed is not None:
+                packed.finish_warmup(self)
+                if self.need_output:
+                    logger.info('DFlash2 Adaptive Verification: fixed D=%d, Auto K off, packed graph sizes=%s.',
+                                packed.width - 1, packed.graphs)
             if getattr(self, 'adaptive', None) is not None:
                 self.adaptive.costs.draft = self.spec_agent.profile_costs
                 if dp > 1:
@@ -938,7 +953,8 @@ class BaseModelAgent:
             yield handle
 
     @record_function('prepare_dp')
-    async def _prepare_dp_v1(self, inputs: ModelInputs, verification: DistributedVerification | None = None):
+    async def _prepare_dp_v1(self, inputs: ModelInputs,
+                             verification: DistributedVerification | PackedBatch | None = None):
         """Prepare dp.
 
         If all inputs are dummy inputs, skip forward. If any of the inputs is prefill, then do prefill. Set padding
@@ -1027,6 +1043,8 @@ class BaseModelAgent:
         if global_is_decoding:
             padding_batch_size = (max(all_batch_sizes) if verification is not None else
                                   self.spec_agent.get_padding_batch_size(max(all_num_tokens)))
+            if isinstance(verification, PackedBatch):
+                padding_batch_size = max(all_num_tokens)
             meta = self.patched_model.get_meta()
             meta.padding_batch_size = padding_batch_size
             logger.debug(f'padding_batch_size={padding_batch_size}')
@@ -1255,7 +1273,10 @@ class BaseModelAgent:
                                   all_routed_experts=None):
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
+        # Packed DFlash2 consumes all logits through slice_extra_inputs. Its
+        # retained proposal lengths refer to the uncompressed draft window.
+        last_logits = logits if getattr(extra_inputs, 'verification_layout', None) is not None else (
+            self._slice_outs(logits, seq_length))
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
@@ -1447,7 +1468,12 @@ class BaseModelAgent:
         dp_verification = None
         groups = lengths = fit_features = None
         limit = None
-        if dp > 1 and getattr(self, 'adaptive', None) is not None:
+        packed = getattr(self, 'packed_verification', None)
+        plan = packed.prepare(self, inputs, extra_inputs, stopping_criteria) if packed is not None else None
+        if plan is not None:
+            if dp == 1:
+                inputs = plan.pack(inputs, local=True)
+        elif dp > 1 and getattr(self, 'adaptive', None) is not None:
             dp_verification = DistributedVerification.prepare(
                 inputs, extra_inputs, speculative_k, self.adaptive, self.spec_agent.specdecode_config,
                 owner=self.need_output, full_window=speculative_full_window)
@@ -1493,7 +1519,9 @@ class BaseModelAgent:
 
         if dp > 1:
             # update inputs for dp
-            if dp_verification is None:
+            if plan is not None:
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan)
+            elif dp_verification is None:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
             else:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, dp_verification)
@@ -1552,6 +1580,8 @@ class BaseModelAgent:
             return_logits=return_logits or return_ce_loss,
             cache_inputs=cache_inputs,
         )
+        if plan is not None:
+            inputs = plan.restore(inputs)
 
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
@@ -1613,6 +1643,8 @@ class BaseModelAgent:
              model_metas) = await self._verify_groups(groups, inputs, extra_inputs, sampling_inputs, stopping_criteria,
                                                       need_broadcast_next, cache_inputs)
 
+        if plan is not None:
+            plan.complete(extra_inputs, batched_output, stopping_criteria)
         if lengths is not None and self.need_output:
             batched_output.verified_lengths = torch.from_numpy(lengths)
             if fit_features is not None:

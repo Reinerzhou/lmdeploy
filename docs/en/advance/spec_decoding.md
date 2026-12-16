@@ -298,6 +298,29 @@ Choose the matching target/draft pair; the two GLM-5.3 variants are not intercha
 
 #### Dynamic DFlash2 drafting and verification
 
+**Standalone Adaptive Verification** keeps the draft block fixed. For an indexed
+Flash target and its paired DFlash2 inference export with block size 8, use
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+```
+
+Auto K defaults to off. No calibration file is needed. Omit
+`--enable-adaptive-verification` to verify the full draft. The DP4, TP2, EP8
+configuration below is also supported. The online estimator uses the maximum
+probability of each conditional shortlist. Warmup measures draft and target
+costs. Each replica budgets from prior predictions and distributes slots using
+the latest predictions. A row can verify zero to seven candidates plus its
+anchor. For example, prefixes of 7, 5 and 3 use 18 real queries in one target
+forward. DP replicas can refill unused slots after graph capacity is synchronized.
+The indexed KDA recurrence uses a rectangular workspace internally with state
+writes disabled for unverified positions.
+
+**Optional Auto K with Adaptive Verification**
+
 TP deployments can use Auto K and Adaptive Verification together with DFlash2.
 This example uses a `DFlash2DraftModel` inference directory with block size 8,
 so each block can propose up to seven tokens. Use the paired inference config and
@@ -330,7 +353,8 @@ Use a router to distribute requests across the four API ports. The batch sizes
 in a profile such as `[[1,7],[8,7],[16,5],[32,7]]` count local decode requests
 per replica. Tune these initial lengths on the actual deployment.
 
-Each attention group contributes one vote. The busiest decoding replica chooses
+With Auto K enabled, each attention group contributes one vote.
+The busiest decoding replica chooses
 the draft length and verification mode. Every replica uses the same verification
 width, limited by the shortest valid prefix across active replicas. Short prompt
 refills can share a forward step to reduce interruptions to decode graph replay.

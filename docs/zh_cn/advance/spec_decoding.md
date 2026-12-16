@@ -371,6 +371,27 @@ if __name__ == '__main__':
 
 #### DFlash2 动态草稿与验证
 
+**仅开启自适应验证**时，草稿块保持固定。使用支持 compact 状态的 Flash
+主模型和匹配的 DFlash2 推理目录，块大小为 8 时每轮生成 7 个候选。
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+```
+
+Auto K 默认关闭，此路径无需校准表。移除 `--enable-adaptive-verification`
+即可固定验证全部候选。也可按下文的方式使用单机 DP4、TP2、EP8。
+选择器在每个已知前缀下计算候选分布的最大概率，在线估计各位置的条件接受率。
+预热时测量草稿和目标模型成本。副本根据历史预测确定预算，再用本轮预测在
+请求之间分配验证位置。每行验证 0 至 7 个候选，另加一个锚点。
+同轮验证 7、5、3 个候选时，目标模型一次前向处理 18 个有效位置。
+图回放允许补齐。DP 同步图容量后，各副本可用剩余位置补充候选。
+现有 KDA 递归调用内部保留矩形缓冲，未验证位置的状态写入已禁用。
+
+**可选的 Auto K 联合模式**
+
 在 TP 服务上，DFlash2 支持同时使用 Auto K 和 Adaptive Verification。
 例如，下面的草稿推理目录采用 `DFlash2DraftModel`，块大小为 8，
 每次最多提议 7 个 token。目录中的 `dflash_config.target_layer_ids`
@@ -399,7 +420,8 @@ lmdeploy serve api_server "$TARGET" \
 通过路由器将请求分发到 4 个服务端口。配置示例 `[[1,7],[8,7],[16,5],[32,7]]`
 中的批量指单个副本的活跃解码行数，初始长度应按实际部署校准。
 
-每个注意力组只提供一份反馈。解码行数最多的副本决定草稿长度和验证模式。
+显式启用 Auto K 时，每个注意力组只提供一份反馈。
+解码行数最多的副本决定草稿长度和验证模式。
 各副本采用同一验证长度，上限为所有活跃副本中最短的有效前缀。
 短请求可在相同轮次进入预填充，减少对解码图回放的打断，但可能增加首包延迟。
 其余已支持的 DP 布局仅支持固定 K。

@@ -257,14 +257,30 @@ def test_variable_width_proposal(monkeypatch, k, rank):
         return
     result.proposal.validate(result.output_draft_token_ids, anchors[:, None], torch.tensor([20, 13]),
                              sampling.sequence_ids)
-    top = logits.view(2, k, -1).topk(2).values
-    torch.testing.assert_close(result.draft_features, top[..., 0] - top[..., 1])
+    top, candidates = logits.view(2, k, -1).topk(selector.top_k)
+    previous = torch.cat([anchors[:, None], result.output_draft_token_ids[:, :-1]], dim=1)
+    query = selector.hidden_projection(hidden.view(2, k + 1, 8)[:, 1:]) * selector.predecessor_codebook[previous]
+    scores = top + (query[:, :, None] * selector.successor_codebook[candidates]).sum(-1)
+    features = torch.logit(scores.double().softmax(-1).amax(-1)).clamp(-40, 40)
+    torch.testing.assert_close(result.draft_features, features.float(), atol=1e-6, rtol=1e-5)
     selector.adaptive_verification = False
     baseline = selector.select(hidden.view(2, k + 1, 8)[:, 1:], logits.view(2, k, -1), anchors,
                                torch.ones(2), torch.ones(2, dtype=torch.bool))
     for current, expected in zip((result.output_draft_token_ids, result.proposal.candidate_ids,
                                   result.proposal.candidate_probs), baseline):
         torch.testing.assert_close(current, expected)
+
+
+def test_conditional_confidence_temperature_ties_and_invalid():
+    scores = torch.tensor([[[1., 1., 1.], [100., 40., 0.], [7., -torch.inf, -torch.inf],
+                            [0., 0., 2.], [4., torch.nan, 0.], [4., torch.inf, 0.], [-torch.inf] * 3]])
+    temperature = torch.tensor([.5, 0., 2.])
+    feature = _selector(True)._confidence_feature(scores.expand(3, -1, -1), temperature)
+    expected = torch.tensor([[0., 40., 40., v] for v in [4., 2., 1.]])
+    expected[2, 1] = 30.
+    expected[:, [0, 3]] -= torch.tensor(2.).log()
+    torch.testing.assert_close(feature[:, :4], expected)
+    assert feature[:, 4:].isnan().all()
 
 
 @pytest.mark.parametrize('adaptive,top_k', [(True, 4), (True, 1), (False, 4)])

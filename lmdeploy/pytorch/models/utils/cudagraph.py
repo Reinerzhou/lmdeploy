@@ -192,17 +192,24 @@ class CudaGraphMixin:
 
         context = get_step_ctx_manager().current_context()
         compact = None if context is None else context.ssm_state_meta
+        state_batches = max_batches
+        if getattr(context, 'packed_q_lengths', None) is not None:
+            # Attention has one row per query. Recurrent banks and KPool
+            # rings remain request-local even as the admission vector changes.
+            state_batches = min(max_batches, context.cache_config.max_batches)
+            decode_query_len = compact.output_state_ids.size(1)
+            input_buffers['packed_q_lengths'] = torch.zeros(state_batches, dtype=torch.long, device=device)
         if compact is not None:
             if not graph_meta.is_ssm or not context.is_decoding:
                 raise ValueError('Compact full-graph buffers require stateful decode.')
             graph_meta.ssm_state_id_buffers = SSMStateMetadata(
-                torch.full((max_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches,), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches, decode_query_len), -1, dtype=torch.int64, device=device))
+                torch.full((state_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
+                torch.full((state_batches,), -1, dtype=torch.int64, device=device),
+                torch.full((state_batches, decode_query_len), -1, dtype=torch.int64, device=device))
 
         # ssm
         if graph_meta.is_ssm:
-            state_ids = torch.full((max_batches, ), -1, dtype=torch.int64, device=device)
+            state_ids = torch.full((state_batches, ), -1, dtype=torch.int64, device=device)
             input_buffers['state_ids'] = state_ids
             if graph_meta.needs_replayssm_force_flush:
                 # This buffer must exist even when dummy capture has no save
@@ -230,6 +237,11 @@ class CudaGraphMixin:
         if compact is not None:
             from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
             stage_compact_state_ids(compact, graph_meta.ssm_state_id_buffers)
+        if 'packed_q_lengths' in graph_meta.input_buffers:
+            lengths = context.packed_q_lengths
+            buffer = graph_meta.input_buffers['packed_q_lengths']
+            buffer[:len(lengths)].copy_(lengths)
+            buffer[len(lengths):].zero_()
 
         block_offsets: Tensor = attn_metadata.block_offsets
         q_start_loc: Tensor = attn_metadata.q_start_loc
@@ -409,6 +421,8 @@ class CudaGraphMixin:
                 context.replayssm_force_flush = force_flush
         if graph_meta.ssm_state_id_buffers is not None:
             context.ssm_state_meta = graph_meta.ssm_state_id_buffers
+        if 'packed_q_lengths' in input_buffers:
+            context.packed_q_lengths = input_buffers['packed_q_lengths']
 
     def get_outputs_cudagraph(self, output_buffers: dict[str, torch.Tensor], input_ids: Tensor, **kwargs):
         """Get outputs from buffers."""

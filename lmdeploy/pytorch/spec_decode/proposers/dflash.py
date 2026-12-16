@@ -272,6 +272,23 @@ class DFlash(BaseSpecProposer):
         target_hidden = self._flatten_target_hidden(extra_inputs)
         context_lengths = self._context_lengths(model_inputs, extra_inputs)
         if model_inputs.is_decoding:
+            layout = getattr(extra_inputs, 'verification_layout', None)
+            if layout is not None:
+                # The target produced no hidden states for unverified
+                # suffixes. Materialize precisely the packed query ranges;
+                # rejected trial KV is hidden by the committed history.
+                context_inputs = model_inputs.clone(
+                    input_ids=model_inputs.input_ids.index_select(1, layout.flat_indices),
+                    seq_length=layout.verified + 1,
+                    is_decoding=False,
+                    target_hidden_states=None,
+                    target_inputs_embeds=None,
+                    state_offsets=None,
+                    ssm_state_meta=None,
+                    ssm_prefill_meta=None,
+                    ssm_source_state_ids=None)
+                starts = self._query_start_positions(model_inputs, context_lengths)
+                return context_inputs, target_hidden, context_lengths, starts
             # The decode verifier always provides a fixed speculative block.
             # Avoid compacting per-row accepted prefixes with boolean indexing:
             # that lowers to aten::nonzero and forces cudaStreamSynchronize.
@@ -349,6 +366,10 @@ class DFlash(BaseSpecProposer):
                 self._draft_model().select_proposal(masks, logits, anchors, temperature, greedy, anchors, anchors)
 
         project()
+        if (getattr(self.specdecode_config, 'enable_adaptive_verification', False)
+                and not getattr(self.specdecode_config, 'auto_k', False)):
+            from ..packed_verification import median_latency
+            return median_latency(project)
         return profile_forward(project)
 
     async def propose_block(

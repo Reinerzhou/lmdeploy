@@ -85,7 +85,7 @@ class CandidateSelector(nn.Module):
 
         Returns selected IDs (batch, steps), candidate IDs and conditional q (both batch, steps, top_k). Each step
         conditions on the previous selection; greedy rows use point-mass q for verification. Adaptive verification also
-        receives a feature computed before drawing any tokens, independent of the sampled path.
+        receives the maximum-probability log odds before each draw, conditional on the preceding path.
         """
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
@@ -99,16 +99,18 @@ class CandidateSelector(nn.Module):
             # Conditional scores and RNG cannot change a singleton choice.
             result = candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
             if self.adaptive_verification:
-                return (*result, torch.zeros_like(unary.squeeze(-1), dtype=torch.float32))
+                return (*result, self._confidence_feature(unary, temperature))
             return result
         projected = self.hidden_projection(hidden)
         predecessor = anchor_ids
-        path, probabilities = [], []
+        path, probabilities, conditional = [], [], []
         for position in range(hidden.shape[1]):
             edge = torch.einsum('br,bkr->bk',
                                 F.embedding(predecessor, self.predecessor_codebook) * projected[:, position],
                                 F.embedding(candidates[:, position], self.successor_codebook))
             scores = unary[:, position] + edge
+            if self.adaptive_verification:
+                conditional.append(scores)
             q = torch.softmax(scores.float() / temperature.clamp_min(1e-6)[:, None], dim=-1)
             greedy_index = scores.argmax(-1)
             if seeds is None:
@@ -128,11 +130,22 @@ class CandidateSelector(nn.Module):
             probabilities.append(q)
         result = torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
         if self.adaptive_verification:
-            # Greedy q is one-hot. Fit the sorted top-two base logit gap
-            # against accepted prefixes, without another vocabulary pass.
-            margin = unary[..., 0].float() - unary[..., 1].float()
-            return (*result, margin.clamp(0., 40.))
+            return (*result, self._confidence_feature(torch.stack(conditional, dim=1), temperature))
         return result
+
+    @staticmethod
+    def _confidence_feature(scores, temperature):
+        """Log odds of one maximum, retaining other ties in the denominator."""
+        # vLLM's acceptance estimator scales pre-sampling scores only for
+        # positive temperatures. The greedy point mass is never the feature.
+        scale = torch.where(temperature > 0, temperature, 1.)
+        scores = scores.float() / scale[:, None, None]
+        maximum, index = scores.max(dim=-1, keepdim=True)
+        # Never subtract from a rounded 1.0. For NaN, +inf and all -inf
+        # preserve an invalid marker so the fit can skip the observation.
+        other = (scores - maximum).exp().scatter_(-1, index, 0.).sum(dim=-1)
+        feature = -other.log().clamp(-40., 40.)
+        return feature.masked_fill(~maximum.squeeze(-1).isfinite(), float('nan'))
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
