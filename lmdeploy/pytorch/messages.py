@@ -231,6 +231,8 @@ class SequenceMeta:
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    # Physical token capacity and mandatory lookahead for speculative decoding.
+    speculative_kv_budget: tuple[int, int] | None = None
 
 
 class SequenceManager:
@@ -848,6 +850,15 @@ class SchedulerSequence:
     def num_all_ids(self):
         """Num all tokens."""
         return self._num_history_ids + self._num_token_ids
+
+    def limit_preallocation(self, size: int, required: int = 0) -> int:
+        """Trim only optional lookahead that cannot fit even when running
+        alone."""
+        budget = self._seq_meta.speculative_kv_budget
+        if budget is None:
+            return size
+        capacity, lookahead = budget
+        return min(size, max(required, lookahead, capacity - self.num_all_ids))
 
     @property
     def num_blocks(self):
