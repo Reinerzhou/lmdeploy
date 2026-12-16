@@ -1697,8 +1697,18 @@ class InputsMakerAsync:
         num_ready = scheduler.num_ready()
         num_running = scheduler.num_running()
         max_batches = self.config.max_batches
-        if num_ready + num_running < max_batches * 0.5:
-            return True
+        active = num_ready + num_running
+        if active < max_batches * 0.5:
+            # A single short arrival can otherwise interrupt almost every
+            # speculative decode. Let nearby arrivals share the prefill, but
+            # keep the interval guard above and never wait for more work
+            # when the decode batch is small or a long prompt is pending.
+            coalesce = (self.config.auto_k_profile and not self._interleaved_prefill_enabled()
+                        and active >= 8 and self._decode_count < 3
+                        and len(waiting) < min(8, active // 2)
+                        and 2 * token_count < self.config.max_prefill_token_num)
+            if not coalesce:
+                return True
 
         # Interleaving counts decode after the executor accepts the submission.
         if not self._interleaved_prefill_enabled():

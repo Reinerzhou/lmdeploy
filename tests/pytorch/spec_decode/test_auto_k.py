@@ -50,6 +50,38 @@ def test_auto_k_config():
         SpeculativeConfig('qwen3_5_mtp', num_speculative_tokens=0, auto_k=True)
 
 
+@pytest.mark.parametrize('active,waiting,interval,profile,turns', [
+    (0, [700], 16, True, 0),
+    (7, [700], 16, True, 0),
+    (8, [700] * 4, 16, True, 0),
+    (32, [700], 16, True, 3),
+    (32, [700], 1, True, 1),
+    (32, [128] * 8, 16, True, 0),
+    (32, [4096], 16, True, 0),
+    (32, [700], 16, False, 0),
+    (64, [700], 16, True, 16),
+    (64, [8192], 16, True, 0),
+])
+def test_profile_bounds_small_prefill_deferral(active, waiting, interval, profile, turns):
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(max_prefill_token_num=8192, max_batches=128, prefill_interval=interval,
+                                   auto_k_profile=[[1, 8]] if profile else None)
+    maker._decode_count = 0
+    maker._has_pending_last_long_context_chunk = lambda: False
+    maker.scheduler = SimpleNamespace(has_waiting=lambda: True, num_ready=lambda: 0, num_running=lambda: active,
+                                     waiting=[SimpleNamespace(num_token_ids=n) for n in waiting])
+    for _ in range(turns):
+        assert not maker.do_prefill_default()
+    assert maker.do_prefill_default()
+    maker._decode_count = 0
+    maker._has_pending_last_long_context_chunk = lambda: True
+    assert maker.do_prefill_default()
+    maker._has_pending_last_long_context_chunk = lambda: False
+    maker.scheduler.has_waiting = lambda: False
+    assert not maker.do_prefill_default()
+    assert maker._decode_count == 0
+
+
 @pytest.mark.parametrize('capacity,expected', [(1, (2, 1)), (4, (5, 3, 2, 1)), (7, (8, 5, 3, 2, 1))])
 def test_auto_graph_widths(capacity, expected):
     assert verification_query_lengths(None, None, capacity + 1, auto_k=True) == expected
