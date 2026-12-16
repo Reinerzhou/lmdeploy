@@ -266,8 +266,17 @@ class AutoSpeculativePolicy:
         if bucket not in self.trials:
             # Nearest calibration point in log space. Active decode rows
             # approximate client concurrency only while the queue is full.
-            _, k = min(self.profile, key=lambda p: max(p[0] / bucket, bucket / p[0]))
-            self.trials[bucket] = _ProfileTrial((k, True), self.candidates)
+            point, k = min(self.profile, key=lambda p: max(p[0] / bucket, bucket / p[0]))
+            # Refilling a large decode batch crosses adjacent eight-row
+            # buckets repeatedly. Near the same calibrated power-of-two
+            # batch, share one trial to avoid switching K on each refill.
+            # Keep the individual bucket for checking prefetched outputs.
+            key = bucket
+            if point >= 128 and point & (point - 1) == 0 and 7 * point <= 8 * bucket <= 8 * point:
+                key = point
+            if key not in self.trials:
+                self.trials[key] = _ProfileTrial((k, True), self.candidates)
+            self.trials[bucket] = self.trials[key]
         return self.trials[bucket].select()
 
     def select(self, batch_size: int) -> int:

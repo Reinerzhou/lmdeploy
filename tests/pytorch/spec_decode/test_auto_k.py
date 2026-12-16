@@ -294,6 +294,23 @@ def test_dspark_starts_with_three_and_reuses_nearby_batches():
     assert policy.select(32) == 3
 
 
+def test_profile_keeps_trial_across_nearby_refills():
+    policy = AutoSpeculativePolicy(7, [(1, 7), (64, 5), (128, 3)])
+    for i in range(64):
+        n = (118, 126, 112, 125)[i % 4]
+        assert policy.select_step(n) == (3, True)
+        policy.observe(torch.ones(n, 4), None, 4)
+    assert policy.select_step(128) == (7, True)
+    assert policy.trials[112] is policy.trials[120] is policy.trials[128]
+    assert policy.select_step(104) == (3, True)
+    assert policy.trials[104] is not policy.trials[128]
+    assert policy.select_step(64) == (5, True)
+    policy = AutoSpeculativePolicy(7, [(120, 5), (128, 3)])
+    assert policy.select_step(120) == (5, True)
+    assert policy.select_step(128) == (3, True)
+    assert policy.trials[120] is not policy.trials[128]
+
+
 def test_profile_cli_and_dispatch():
     parser = ArgumentParser()
     ArgumentHelper.add_spec_group(parser)
