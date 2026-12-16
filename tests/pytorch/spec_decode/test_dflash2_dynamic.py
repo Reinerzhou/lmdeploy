@@ -175,16 +175,56 @@ def test_variable_width_proposal(monkeypatch, k, rank):
         torch.testing.assert_close(current, expected)
 
 
+@pytest.mark.parametrize('adaptive,top_k', [(True, 4), (True, 1), (False, 4)])
+@pytest.mark.parametrize('steps', [5, 7])
+@torch.inference_mode()
+def test_selector_replay_matches_padded_selection_on_cpu(monkeypatch, adaptive, top_k, steps):
+    import lmdeploy.pytorch.nn.multinomial_sampling as sampling
+
+    # Exercise the same mixed-policy inputs without a device-specific sampler.
+    def sample(scores, seeds, offsets, order):
+        idx = (seeds + offsets) % scores.size(-1)
+        return order.gather(-1, idx[:, None]).squeeze(-1)
+
+    monkeypatch.setattr(sampling, 'multinomial_sampling', sample)
+    torch.manual_seed(91)
+    selector = _selector(adaptive)
+    selector.top_k = top_k
+    graph = DFlash2SelectorGraph(selector, 4, steps, 8, 16, torch.float32, torch.bfloat16, 'cpu')
+
+    def replay():
+        graph.outputs = graph._run()
+
+    graph.graph = SimpleNamespace(replay=replay)
+    if adaptive:
+        assert graph.logits is None
+        assert graph.candidates.shape == graph.unary.shape == (4, steps, top_k)
+        addresses = graph.candidates.data_ptr(), graph.unary.data_ptr()
+    previous = None
+    for n in (4, 1, 3, 2):
+        rows = torch.arange(n)
+        logits = torch.randn(n, steps, 16)
+        logits[:, :, :2] = 3.  # Also cover ties after FP32 to BF16 conversion.
+        args = (torch.randn(n, steps, 8), logits, rows, torch.ones(n), rows % 2 == 0, rows + 13, rows + 9)
+        actual = graph.replay(*args)
+        expected = selector.select(args[0], logits.bfloat16(), *args[2:])
+        torch.testing.assert_close(actual, expected)
+        if adaptive:
+            assert addresses == (graph.candidates.data_ptr(), graph.unary.data_ptr())
+        if previous is not None:
+            torch.testing.assert_close(*previous, atol=0, rtol=0)
+        previous = actual, tuple(value.clone() for value in actual)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graph replay')
 def test_selector_graph_switches_width_without_aliasing():
     torch.manual_seed(17)
     selector = _selector(True, 'cuda')
     model = SimpleNamespace(selector_graphs={}, candidate_selector=selector)
-    workspace = torch.empty(4 * 7, 16, device='cuda')
     with torch.inference_mode():
         for batch in (1, 4):
             for k in (7, 5, 3):
-                graph = DFlash2SelectorGraph(selector, batch, k, 8, 16, torch.float32, torch.float32, 'cuda', workspace)
+                graph = DFlash2SelectorGraph(selector, batch, k, 8, 16, torch.float32, torch.float32, 'cuda')
                 graph.capture()
                 model.selector_graphs[batch, k] = graph
         previous = None

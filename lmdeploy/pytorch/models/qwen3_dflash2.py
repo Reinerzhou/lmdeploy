@@ -90,6 +90,11 @@ class CandidateSelector(nn.Module):
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=True)
+        return self.select_candidates(hidden, unary, candidates, anchor_ids, temperature, is_greedy, seeds, offsets)
+
+    def select_candidates(self, hidden, unary, candidates, anchor_ids, temperature, is_greedy, seeds, offsets):
+        """Condition each proposal on its predecessor using the sorted
+        shortlist."""
         if self.top_k == 1:
             # Conditional scores and RNG cannot change a singleton choice.
             result = candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
@@ -239,17 +244,21 @@ class DFlash2SelectorGraph:
     """Shape-bucketed selector graph with replay inputs, not captured
     policies."""
 
-    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device, workspace=None):
+    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device):
         """Allocate fixed-shape input and policy buffers for one selector graph
         bucket."""
         self.selector = selector
         self.hidden = torch.zeros(batch, steps, hidden_size, dtype=dtype, device=device)
-        # Replay inputs are serialized on the worker stream. The model owns
-        # all buckets and clones live outputs before reusing this scratch.
-        if workspace is None:
-            self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
+        if selector.adaptive_verification:
+            # Multiple draft widths share the target head. Write its top-K
+            # directly into stable graph inputs, skipping the vocabulary
+            # copy and selection on padded rows. Keep inactive IDs valid.
+            shape = (batch, steps, selector.top_k)
+            self.unary = torch.zeros(shape, dtype=logit_dtype, device=device)
+            self.candidates = torch.zeros(shape, dtype=torch.long, device=device)
+            self.logits = None
         else:
-            self.logits = workspace[:batch * steps].view(batch, steps, vocab_size)
+            self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
         self.anchors = torch.zeros(batch, dtype=torch.long, device=device)
         self.temperature = torch.ones(batch, dtype=torch.float32, device=device)
         self.greedy = torch.ones(batch, dtype=torch.bool, device=device)
@@ -260,6 +269,9 @@ class DFlash2SelectorGraph:
     def _run(self):
         """Run selection using the graph-owned input and sampling-policy
         buffers."""
+        if self.logits is None:
+            return self.selector.select_candidates(self.hidden, self.unary, self.candidates, self.anchors,
+                                                   self.temperature, self.greedy, self.seeds, self.offsets)
         return self.selector.select(self.hidden, self.logits, self.anchors, self.temperature, self.greedy,
                                     self.seeds, self.offsets)
 
@@ -283,10 +295,15 @@ class DFlash2SelectorGraph:
         together; omitting them resets both RNG buffers to zero.
         """
         batch = hidden.size(0)
-        if hidden.size(1) != self.hidden.size(1) or logits.size(1) != self.logits.size(1):
+        if hidden.size(1) != self.hidden.size(1) or logits.shape[:2] != hidden.shape[:2]:
             raise ValueError('DFlash2 selector graph and proposal width differ.')
         self.hidden[:batch].copy_(hidden)
-        self.logits[:batch].copy_(logits)
+        if self.logits is None:
+            # Match the original copy's dtype conversion before ranking.
+            torch.topk(logits.to(self.unary.dtype), self.selector.top_k, dim=-1, sorted=True,
+                       out=(self.unary[:batch], self.candidates[:batch]))
+        else:
+            self.logits[:batch].copy_(logits)
         self.anchors[:batch].copy_(anchors)
         self.temperature[:batch].copy_(temperature)
         self.greedy[:batch].copy_(greedy)

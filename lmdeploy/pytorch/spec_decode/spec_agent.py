@@ -208,16 +208,11 @@ class SpecModelAgent(BaseSpecModelAgent):
                         profile = getattr(self.specdecode_config, 'auto_k_profile', None)
                         lengths = profiled_draft_lengths(self.num_spec_tokens, profile or ())
                         logit_dtype = target_model.lm_head.weight.dtype
-                        workspace = None
-                        if len(lengths) > 1 and buckets:
-                            workspace = torch.zeros(max(buckets) * self.num_spec_tokens, self.model_config.vocab_size,
-                                                    dtype=logit_dtype, device=self.device)
                         for batch in sorted(buckets):
                             for steps in lengths:
                                 draft.selector_graphs[batch, steps] = DFlash2SelectorGraph(
                                     draft.candidate_selector, batch, steps, self.model_config.hidden_size,
-                                    self.model_config.vocab_size, self.model_config.dtype, logit_dtype, self.device,
-                                    workspace=workspace)
+                                    self.model_config.vocab_size, self.model_config.dtype, logit_dtype, self.device)
 
     def build_graph_runner(self):
         """Build graph runner."""
