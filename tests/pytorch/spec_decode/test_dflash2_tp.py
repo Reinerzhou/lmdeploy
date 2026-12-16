@@ -16,7 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 
-def _worker(rank, world, rendezvous):
+def _worker(rank, world, rendezvous, dynamic):
     from lmdeploy.pytorch.backends.communicator import DeviceCommunicator
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
@@ -44,7 +44,7 @@ def _worker(rank, world, rendezvous):
             head.tp, head.tp_group, head.all_reduce = world, dist.group.WORLD, world > 1
             head.vocab_size, head._logits_gather_workspace = 11, None
             head._communicator = DeviceCommunicator(dist.group.WORLD)
-            cfg = SimpleNamespace(hidden_size=8, vocab_size=11,
+            cfg = SimpleNamespace(hidden_size=8, vocab_size=11, adaptive_verification=dynamic,
                                   dflash_config={'selector_rank': 3, 'selector_top_k': 4})
             selector = CandidateSelector(cfg, dtype=torch.float32)
             for parameter in selector.parameters():
@@ -56,18 +56,22 @@ def _worker(rank, world, rendezvous):
                 return selector.select(*args)
 
             draft.select_proposal = select
-            proposer = DFlash(SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
+            proposer = DFlash(SimpleNamespace(num_speculative_tokens=7 if dynamic else 3, mask_token_id=10,
                                                target_layer_ids=(0,), model_config=None), device='cpu')
+            proposer.adaptive_verification = dynamic
             proposer.model = draft
             proposer.target_model = SimpleNamespace(get_logits=head)
             proposer._materialize_context = lambda *args: None
-            for step, batch in enumerate((3, 1, 2)):
+            # The next proposal width can differ from the current target
+            # width. Include a TP4 refill after a short verification.
+            cases = ((3, 7), (1, 3), (2, 5), (3, 1), (2, 7)) if dynamic else ((3, 3), (1, 3), (2, 3))
+            for step, (batch, k) in enumerate(cases):
                 torch.manual_seed(1000 + step)  # owner-only selection advances its CPU reference RNG
-                hidden = torch.randn(1, batch * 4, 8)
+                hidden = torch.randn(1, batch * (k + 1), 8)
                 anchors = torch.arange(batch) + step
                 positions = torch.full((batch,), 7 + step, dtype=torch.long)
                 inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=torch.full((batch,), 4))
-                query = SimpleNamespace(seq_length=torch.full((batch,), 4), history_lengths=positions,
+                query = SimpleNamespace(seq_length=torch.full((batch,), k + 1), history_lengths=positions,
                                         dp_meta=None, ssm_state_meta=None)
                 proposer._prepare_context_materialization = lambda *args: (None, None, None, None)
                 proposer._build_query_inputs = lambda *args, **kwargs: query
@@ -75,27 +79,32 @@ def _worker(rank, world, rendezvous):
                 extra = ARSpecExtraInputs(next_token_ids=anchors)
                 sampling = SimpleNamespace(temperature=None, max_top_k=1, has_greedy=True,
                                            random_seeds=None, random_offsets=None, sequence_ids=torch.arange(batch))
-                output = asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling))
+                output = asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling,
+                                                            num_draft_tokens=k if dynamic else None))
                 dist.broadcast(output, src=0)
-                mask_hidden = hidden.reshape(batch, 4, 8)[:, 1:]
+                mask_hidden = hidden.reshape(batch, k + 1, 8)[:, 1:]
                 expected_logits = F.linear(mask_hidden, full_weight[:11])
-                expected, _, _ = selector.select(mask_hidden, expected_logits, anchors, torch.ones(batch),
-                                                  torch.ones(batch, dtype=torch.bool))
-                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                expected = selector.select(mask_hidden, expected_logits, anchors, torch.ones(batch),
+                                           torch.ones(batch, dtype=torch.bool))
+                torch.testing.assert_close(output, expected[0], rtol=0, atol=0)
+                if dynamic:
+                    assert extra.draft_features.shape == (batch, k)
+                    if rank == 0:
+                        torch.testing.assert_close(extra.draft_features, expected[3])
                 if rank == 0:
                     assert extra.proposal is not None
                     extra.proposal.validate(output, anchors[:, None], positions, sampling.sequence_ids)
-                    torch.testing.assert_close(extra.proposal.dense(11).sum(-1), torch.ones(batch, 3))
+                    torch.testing.assert_close(extra.proposal.dense(11).sum(-1), torch.ones(batch, k))
                 else:
                     assert extra.proposal is None
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize('world', [1, 2])
-def test_dflash2_tp_head_collective_and_owner_q(tmp_path, world):
+@pytest.mark.parametrize('world,dynamic', [(1, False), (2, False), (4, True)])
+def test_dflash2_tp_head_collective_and_owner_q(tmp_path, world, dynamic):
     rendezvous = (tmp_path / 'gloo-store').as_uri()
-    mp.spawn(_worker, args=(world, rendezvous), nprocs=world, join=True)
+    mp.spawn(_worker, args=(world, rendezvous, dynamic), nprocs=world, join=True)
 
 
 def _dp_worker(rank, rendezvous, tp, width):
