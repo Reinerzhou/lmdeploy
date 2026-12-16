@@ -390,6 +390,8 @@ def select_verification_inputs(inputs, extra_inputs, length: int):
         logits_indices=None,
         seq_logit_length=None,
     )
+    proposal = getattr(extra_inputs, 'proposal', None)
     return execution, extra_inputs.clone(
+        proposal=proposal.prefix(length) if proposal is not None else None,
         draft_features=extra_inputs.draft_features[:, :length] if extra_inputs.draft_features is not None else None,
         output_draft_token_ids=extra_inputs.output_draft_token_ids[:, :length].contiguous())

@@ -1319,7 +1319,8 @@ class BaseModelAgent:
                 values = extra.draft_features.float().cpu().numpy()
                 features = None if direct else values
                 probs = values if direct else self.adaptive.probabilities(values)
-                anchor = int(config.method == 'dspark' and not config.dspark.sample_from_anchor)
+                anchor = int(config.method == 'dflash' or
+                             (config.method == 'dspark' and not config.dspark.sample_from_anchor))
                 profile = self.adaptive.costs
                 costs = profile.group_costs(batch, values.shape[1], next_k, config.method, anchor,
                                             all_fit_width=profile.all_fit_width(inputs))

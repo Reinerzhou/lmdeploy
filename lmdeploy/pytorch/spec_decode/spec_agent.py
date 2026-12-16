@@ -33,7 +33,7 @@ from .proposers.base import (
     build_specdecode_proposer,
 )
 from .reject_sampler import RejectionSampler
-from .verification import BatchVerificationPolicy, verification_query_lengths
+from .verification import BatchVerificationPolicy, profiled_draft_lengths, verification_query_lengths
 
 if TYPE_CHECKING:
     pass
@@ -205,12 +205,19 @@ class SpecModelAgent(BaseSpecModelAgent):
                         buckets = (self.cache_config.cudagraph_capture_batch_sizes
                                    or _get_capture_batch_size_impl(self.cache_config.max_batches))
                         draft = self.proposer.model
-                        for batch in buckets:
-                            draft.selector_graphs[batch] = DFlash2SelectorGraph(
-                                draft.candidate_selector, batch, self.num_spec_tokens, self.model_config.hidden_size,
-                                self.model_config.vocab_size, self.model_config.dtype,
-                                target_model.lm_head.weight.dtype,
-                                self.device)
+                        profile = getattr(self.specdecode_config, 'auto_k_profile', None)
+                        lengths = profiled_draft_lengths(self.num_spec_tokens, profile or ())
+                        logit_dtype = target_model.lm_head.weight.dtype
+                        workspace = None
+                        if len(lengths) > 1 and buckets:
+                            workspace = torch.zeros(max(buckets) * self.num_spec_tokens, self.model_config.vocab_size,
+                                                    dtype=logit_dtype, device=self.device)
+                        for batch in sorted(buckets):
+                            for steps in lengths:
+                                draft.selector_graphs[batch, steps] = DFlash2SelectorGraph(
+                                    draft.candidate_selector, batch, steps, self.model_config.hidden_size,
+                                    self.model_config.vocab_size, self.model_config.dtype, logit_dtype, self.device,
+                                    workspace=workspace)
 
     def build_graph_runner(self):
         """Build graph runner."""
@@ -716,7 +723,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                     else:
                         execution = f'CUDA graph buckets {sorted(selector_graphs)}' if selector_graphs else 'eager'
                     logger.info('DFlash2 selector execution: %s', execution)
-                if adaptive and self.method == 'dspark':
+                if adaptive and self.method in ('dspark', 'dflash'):
                     hidden_size = self.proposer.get_target_hidden_size(target_model_config)
                     for batch in capture_batch_sizes:
                         for width in range(1, self.num_spec_tokens + 2):

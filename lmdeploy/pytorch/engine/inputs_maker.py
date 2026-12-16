@@ -1733,7 +1733,7 @@ class InputsMakerAsync:
         if self.auto_speculation is not None and next_running:
             # A prefill batch counts new arrivals, not the decode batch they
             # will join. A short initial draft can cap every row of a shared
-            # verification graph. Let adaptive DSpark trim the first window
+            # verification graph. Let the block proposer trim the first window
             # once the merged batch and its confidence scores are available.
             if inputs is None or (inputs.is_decoding and not inputs.is_dummy):
                 k, full = self.auto_speculation.select_step(len(next_running))
@@ -1742,7 +1742,7 @@ class InputsMakerAsync:
                     forward_inputs['speculative_full_window'] = True
             elif not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk):
                 spec = self.executor.specdecode_config
-                if spec.method == 'dspark' and spec.enable_adaptive_verification:
+                if spec.method in ('dspark', 'dflash') and spec.enable_adaptive_verification:
                     forward_inputs['speculative_k'] = spec.num_speculative_tokens
                 else:
                     forward_inputs['speculative_k'] = self.auto_speculation.prefill_length(len(next_running))

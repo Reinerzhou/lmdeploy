@@ -108,6 +108,7 @@ class ARSpecExtraInputs(ExtraInputs):
 
             return ARSpecExtraInputs(
                 output_draft_token_ids=merge_rows(left, right, -1),
+                proposal=proposal,
                 draft_features=(merge_rows(self.draft_features, other.draft_features, 0)
                                 if self.draft_features is not None else None),
                 preserve_drafts=True,
@@ -116,6 +117,8 @@ class ARSpecExtraInputs(ExtraInputs):
                                      or left.size(1) != right.size(1)),
                 num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]))
         width = min(left.size(1), right.size(1))
+        if proposal is not None and left.size(1) != right.size(1):
+            proposal = proposal.prefix(width)
         draft_ids = torch.cat([left[:, :width], right[:, :width]], dim=0)
         rejected = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
         return ARSpecExtraInputs(output_draft_token_ids=draft_ids,

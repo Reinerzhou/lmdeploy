@@ -68,6 +68,7 @@ class CandidateSelector(nn.Module):
         super().__init__()
         rank = config.dflash_config['selector_rank']
         self.top_k = config.dflash_config['selector_top_k']
+        self.adaptive_verification = getattr(config, 'adaptive_verification', False)
         self.predecessor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
                                                 requires_grad=False)
         self.successor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
@@ -83,14 +84,18 @@ class CandidateSelector(nn.Module):
         path.
 
         Returns selected IDs (batch, steps), candidate IDs and conditional q (both batch, steps, top_k). Each step
-        conditions on the previous selection; greedy rows use point-mass q for verification.
+        conditions on the previous selection; greedy rows use point-mass q for verification. Adaptive verification also
+        receives a feature computed before drawing any tokens, independent of the sampled path.
         """
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=True)
         if self.top_k == 1:
             # Conditional scores and RNG cannot change a singleton choice.
-            return candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
+            result = candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
+            if self.adaptive_verification:
+                return (*result, torch.zeros_like(unary.squeeze(-1), dtype=torch.float32))
+            return result
         projected = self.hidden_projection(hidden)
         predecessor = anchor_ids
         path, probabilities = [], []
@@ -116,7 +121,13 @@ class CandidateSelector(nn.Module):
             predecessor = candidates[:, position].gather(-1, index[:, None]).squeeze(-1)
             path.append(predecessor)
             probabilities.append(q)
-        return torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
+        result = torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
+        if self.adaptive_verification:
+            # Greedy q is one-hot. Fit the sorted top-two base logit gap
+            # against accepted prefixes, without another vocabulary pass.
+            margin = unary[..., 0].float() - unary[..., 1].float()
+            return (*result, margin.clamp(0., 40.))
+        return result
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
@@ -169,8 +180,8 @@ class DFlash2DraftModel(DFlashDraftModel):
     def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
         """Use the smallest captured batch bucket that fits, or select
         eagerly."""
-        for batch, graph in sorted(self.selector_graphs.items()):
-            if batch >= hidden.size(0) and graph.graph is not None:
+        for (batch, steps), graph in self.selector_graphs.items():
+            if steps == hidden.size(1) and batch >= hidden.size(0) and graph.graph is not None:
                 return graph.replay(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
         return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
 
@@ -228,12 +239,17 @@ class DFlash2SelectorGraph:
     """Shape-bucketed selector graph with replay inputs, not captured
     policies."""
 
-    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device):
+    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device, workspace=None):
         """Allocate fixed-shape input and policy buffers for one selector graph
         bucket."""
         self.selector = selector
         self.hidden = torch.zeros(batch, steps, hidden_size, dtype=dtype, device=device)
-        self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
+        # Replay inputs are serialized on the worker stream. The model owns
+        # all buckets and clones live outputs before reusing this scratch.
+        if workspace is None:
+            self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
+        else:
+            self.logits = workspace[:batch * steps].view(batch, steps, vocab_size)
         self.anchors = torch.zeros(batch, dtype=torch.long, device=device)
         self.temperature = torch.ones(batch, dtype=torch.float32, device=device)
         self.greedy = torch.ones(batch, dtype=torch.bool, device=device)
@@ -267,6 +283,8 @@ class DFlash2SelectorGraph:
         together; omitting them resets both RNG buffers to zero.
         """
         batch = hidden.size(0)
+        if hidden.size(1) != self.hidden.size(1) or logits.size(1) != self.logits.size(1):
+            raise ValueError('DFlash2 selector graph and proposal width differ.')
         self.hidden[:batch].copy_(hidden)
         self.logits[:batch].copy_(logits)
         self.anchors[:batch].copy_(anchors)

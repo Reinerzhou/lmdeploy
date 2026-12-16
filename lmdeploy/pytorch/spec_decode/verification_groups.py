@@ -50,9 +50,16 @@ def merge_verification_groups(results, order, width, strategy):
         return [torch.nn.functional.pad(x, (0, width - x.shape[1]), value=fill) for x in values]
 
     extras, stops, next_ids, outputs, metas = zip(*results)
+    proposal = extras[0].proposal
+    for part in extras[1:]:
+        if (proposal is None) != (part.proposal is None):
+            raise RuntimeError('Cannot restore DFlash2 groups with missing proposal state.')
+        if proposal is not None:
+            proposal = proposal.merge(part.proposal)
     emitted = merge(padded([e.output_token_ids for e in extras], -1))
     rejected = merge([width - e.output_token_ids.shape[1] + e.num_rejected_tokens for e in extras])
     extra = extras[0].clone(next_token_ids=merge(next_ids), output_token_ids=emitted, num_rejected_tokens=rejected,
+                            proposal=proposal.select(inverse) if proposal is not None else None,
                             output_draft_token_ids=merge([e.output_draft_token_ids for e in extras]),
                             draft_features=(merge([e.draft_features for e in extras])
                                             if extras[0].draft_features is not None else None))

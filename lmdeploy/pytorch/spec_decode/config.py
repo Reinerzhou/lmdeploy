@@ -55,7 +55,7 @@ def build_specdecode_config(target_model,
                     or engine_config.enable_return_routed_experts
                     or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
                     or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('Batch verification requires CUDA MTP or DSpark with DP=EP=DCP=1 '
+                raise ValueError('Batch verification requires CUDA MTP, DFlash2 or DSpark with DP=EP=DCP=1 '
                                  '(or TP1 DP=EP DSpark with Auto K and adaptive verification) and without '
                                  'ReplaySSM, microbatch, routed-expert output, or KV transfer.')
         if speculative_config.method == 'dspark':
@@ -97,6 +97,8 @@ def build_specdecode_config(target_model,
         if dynamic:
             specdecode_config.num_speculative_tokens_per_batch_size = schedule
             specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
+            if speculative_config.method == 'dflash':
+                specdecode_config.model_config.hf_config.adaptive_verification = True
             if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
                 specdecode_config.model_config.hf_config.adaptive_verification = True
                 specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
@@ -118,6 +120,8 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        if dynamic and not is_dflash2(specdecode_config.model_config.hf_config):
+            raise ValueError('Dynamic dflash requires a DFlash2DraftModel checkpoint.')
         if is_dflash2(specdecode_config.model_config.hf_config):
             if engine_config.empty_init:
                 raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')

@@ -994,9 +994,9 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
-        auto_k_profile: Optional measured [batch, K] points for DSpark Auto K
+        auto_k_profile: Optional [batch, K] starting points for DSpark or DFlash2 Auto K
             with adaptive verification on a single DP replica.
-        auto_k: Learn a shared MTP or DSpark proposal and verification budget from decode throughput.
+        auto_k: Learn a shared MTP, DSpark or DFlash2 proposal and verification budget from decode throughput.
         num_speculative_tokens_per_batch_size: Dynamic SD proposal schedule as inclusive (start, end, K) ranges.
         enable_adaptive_verification: Choose each request's verification length from estimated acceptance and
             measured GPU costs. May be combined with Dynamic SD or auto_k.
@@ -1038,8 +1038,8 @@ class SpeculativeConfig:
         if self.auto_k and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1):
             raise ValueError('auto_k requires a positive integer num_speculative_tokens.')
         if self.auto_k_profile is not None:
-            if self.method != 'dspark' or not self.auto_k or not self.enable_adaptive_verification:
-                raise ValueError('auto_k_profile requires dspark with Auto K and adaptive verification.')
+            if self.method not in ('dspark', 'dflash') or not self.auto_k or not self.enable_adaptive_verification:
+                raise ValueError('auto_k_profile requires dspark or DFlash2 with Auto K and adaptive verification.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
             points = BatchVerificationPolicy(self.num_speculative_tokens, self.auto_k_profile)
             if any(k == 0 for _, k in points.buckets):
@@ -1051,8 +1051,10 @@ class SpeculativeConfig:
                 and (type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1)):
             raise ValueError('Dynamic SD and adaptive verification require positive integer num_speculative_tokens.')
         if self.auto_k or has_schedule or dynamic or self.enable_adaptive_verification:
-            if self.method not in ('dspark', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
-                raise ValueError('Batch-dependent speculation requires dspark or an MTP method.')
+            if self.method == 'dflash' and self.auto_k_profile is None:
+                raise ValueError('Dynamic DFlash2 requires Auto K, adaptive verification and auto_k_profile.')
+            if self.method not in ('dspark', 'dflash', 'deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
+                raise ValueError('Batch-dependent speculation requires dspark, DFlash2 or an MTP method.')
             from lmdeploy.pytorch.spec_decode.verification import BatchVerificationPolicy
             for field in ('verification_batch_sizes', 'draft_batch_sizes'):
                 BatchVerificationPolicy.from_config(self, field)

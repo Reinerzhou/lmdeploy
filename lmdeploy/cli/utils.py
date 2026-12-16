@@ -937,10 +937,10 @@ class ArgumentHelper:
         spec_group.add_argument('--enable-adaptive-verification', action='store_true',
                                 help='Choose a verification prefix per request from acceptance and measured costs.')
         spec_group.add_argument('--speculative-auto-k', action='store_true',
-                                help='Learn MTP or DSpark draft and verification K from decode throughput.')
+                                help='Learn MTP, DSpark or DFlash2 draft and verification K from decode throughput.')
         spec_group.add_argument('--speculative-auto-k-profile', type=json.loads,
-                                help='Warm-start DSpark Auto K and adaptive verification with measured '
-                                'JSON [[batch,K],...] points. Requires DP=EP=1.')
+                                help='Warm-start DSpark or DFlash2 Auto K and adaptive verification with '
+                                'JSON [[batch,K],...] points. Requires DP=EP=1 and a profile for dynamic DFlash2.')
         spec_group.add_argument('--speculative-verification-batch-sizes', type=json.loads, default=None,
                                 help='MTP or DSpark target verification buckets as JSON [[batch_upper_bound,K],...]. '
                                 'The last K also applies above the final bound.')

@@ -128,7 +128,7 @@ class ForwardCosts:
             target = curve(table, k + 1, replay=True)
             if self.target_projection:
                 target = target + curve(self.target_projection, k + 1)
-            if method == 'dspark':
+            if method in ('dspark', 'dflash'):
                 draft = curve(self.context, k + 1)
                 if next_k:
                     draft = draft + curve(self.draft, next_k + anchor_extra, replay=True)
