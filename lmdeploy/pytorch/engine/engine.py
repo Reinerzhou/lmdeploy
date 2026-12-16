@@ -228,6 +228,10 @@ class Engine(EngineBase):
                                         cache_config=cache_config,
                                         seq_strategy=self.seq_strategy,
                                         sampling_strategy=self.sampling_strategy)
+        if self.specdecode_config is not None and cache_config.window_size <= 0:
+            blocks = cache_config.num_gpu_blocks - cache_config.num_reserved_gpu_blocks
+            capacity = blocks * cache_config.block_size * cache_config.dcp
+            self.seq_meta.speculative_kv_budget = (capacity, self.engine_strategy.get_num_required_tokens())
         scheduler_connector = build_kv_connector(
             KVConnectorRole.SCHEDULER,
             cache_config,

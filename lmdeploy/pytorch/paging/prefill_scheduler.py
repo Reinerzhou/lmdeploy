@@ -911,7 +911,7 @@ class _PrefillScheduler:
         kv_token_limit = self._prefill_kv_token_limit(seq, token_budget)
         if kv_token_limit is None:
             seq.kv_token_limit = None
-            return prealloc_size
+            return seq.limit_preallocation(prealloc_size)
 
         seq.kv_token_limit = kv_token_limit
         return 0
@@ -941,6 +941,7 @@ class _PrefillScheduler:
         old_kv_token_limit = seq.kv_token_limit
         if is_last_chunk:
             seq.kv_token_limit = None
+            prealloc_size = seq.limit_preallocation(prealloc_size)
         else:
             seq.kv_token_limit = seq.num_history_ids + chunk_size
             prealloc_size = 0

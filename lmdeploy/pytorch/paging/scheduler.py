@@ -446,12 +446,13 @@ class Scheduler:
             if num_required_blocks == 0:
                 continue
 
+            alloc_size = seq.limit_preallocation(prealloc_size, num_required_tokens)
             if eviction_helper.try_make_capacity_for(
                 seq,
                 self.hanging + self.waiting,
-                prealloc_size,
+                alloc_size,
             ):
-                self.block_manager.allocate(seq, prealloc_size)
+                self.block_manager.allocate(seq, alloc_size)
                 self.block_trie.allocate(seq)
                 continue
 

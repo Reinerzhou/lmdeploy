@@ -508,6 +508,44 @@ def _make_scheduler_for_decode_growth(num_gpu_blocks: int = 2):
     return scheduler, block_size
 
 
+@pytest.mark.parametrize('path', ['decode', 'prefill', 'last_chunk'])
+def test_speculative_optional_lookahead_at_capacity(path):
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    # K=8, prefill_interval=16. One block is free. The mandatory 18 tokens
+    # fit, but allocating another 144 tokens would preempt the only row.
+    config = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=5,
+                         num_reserved_gpu_blocks=1, max_prefill_token_num=512)
+    meta = SequenceMeta(64, strategy=ARSpecSequenceStrategy(), speculative_kv_budget=(256, 18))
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=192), config, seq_meta=meta)
+    seq = scheduler.add_session(1).add_sequence([1] * 177)
+    if path == 'prefill':
+        assert scheduler.schedule(is_prefill=True, prealloc_size=144).running == [seq]
+    else:
+        assert scheduler.schedule(is_prefill=True).running == [seq]
+        scheduler.activate_seqs([seq])
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 1
+        if path == 'decode':
+            assert scheduler.schedule_running([seq], num_required_tokens=18, prealloc_size=144) == [True]
+        else:
+            assert scheduler.reserve_long_context_chunk(seq, chunk_size=177, prealloc_size=144, is_last_chunk=True)
+    assert seq.num_blocks == 4
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
+
+
+def test_speculative_preallocation_preserves_required_space():
+    scheduler, _ = _make_scheduler_for_decode_growth(num_gpu_blocks=5)
+    seq = scheduler.add_session(1).add_sequence([1] * 16)
+    assert seq.limit_preallocation(9) == 9
+    scheduler.seq_meta.speculative_kv_budget = (20, 6)
+    assert seq.limit_preallocation(3) == 3
+    assert seq.limit_preallocation(9) == 6
+    assert seq.limit_preallocation(9, required=7) == 7
+    assert scheduler.schedule(is_prefill=True, prealloc_size=9).running == []
+    scheduler.seq_meta.speculative_kv_budget = (64, 6)
+    assert seq.limit_preallocation(9) == 9
+
+
 def test_schedule_running_reclaims_waiting_blocks_for_decode_growth():
     scheduler, block_size = _make_scheduler_for_decode_growth(num_gpu_blocks=2)
     decode = scheduler.add_session(100).add_sequence([1] * block_size)
