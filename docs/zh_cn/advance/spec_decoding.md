@@ -212,6 +212,15 @@ Adaptive Verification 利用草稿模型的置信度头和预热耗时，
 用每行每毫秒提交量评估当前策略。按 K 从大到小轮流试探，遇到当前 K 时试另一种
 验证方式。候选必须连续两组都比原策略总体速率高出 3% 以上，且超过原策略中
 第四快的一组才切换。每组 4 个有效样本，试探在该批量组内最多调度 16 次。
+每步每行最多提交 K+1 个 token。如果剩余步即使耗时为零且全部接受也无法胜出，
+调度器就提前结束本次试探。
+切换 K 或验证方式后，再看 4 组新样本。如果这 4 组的速率中位数没有比切换前的平均速率
+高出 3% 以上，或连续 16 次调度没有有效计时，就恢复原策略。试探连续失败时，
+后续试探间隔从 1 个基准窗口逐步增加到 4 个。基准速率超出原有波动范围时，
+调度器会提前恢复试探。
+
+如果预取的批次中有已结束的请求，只统计仍在生成的行，计入本轮的首个停止 token。
+剩余行数仍属于原来的批量组时才保留计时。
 整窗模式下，等长草稿或每行均能覆盖当前 K 的混合草稿可省去按行选择长度的同步。
 混合草稿存在短行或最短有效长度未知时，仍走自适应验证。
 每行都能覆盖所选 K、整窗验证和新草稿长度都等于 K 时，合批也能贡献有效计时。
@@ -355,10 +364,67 @@ if __name__ == '__main__':
 
 请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
 
-| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
-| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+| Target                  | DFlash2 draft                  | 并行方式                                    | Prefix 复用                              |
+| ----------------------- | ------------------------------ | ------------------------------------------- | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP                            | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2、DP4/EP4/TP1 或 DP4/EP8/TP2 | 本地及 Mooncake Store prefill checkpoint |
+
+#### DFlash2 动态草稿与验证
+
+**仅开启自适应验证**时，草稿块保持固定。使用支持 compact 状态的 Flash
+主模型和匹配的 DFlash2 推理目录，块大小为 8 时每轮生成 7 个候选。
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 --enable-adaptive-verification
+```
+
+Auto K 默认关闭，此路径无需校准表。移除 `--enable-adaptive-verification`
+即可固定验证全部候选。也可按下文的方式使用单机 DP4、TP2、EP8。
+选择器在每个已知前缀下计算候选分布的最大概率，在线估计各位置的条件接受率。
+预热时测量草稿和目标模型成本。副本根据历史预测确定预算，再用本轮预测在
+请求之间分配验证位置。每行验证 0 至 7 个候选，另加一个锚点。
+同轮验证 7、5、3 个候选时，目标模型一次前向处理 18 个有效位置。
+图回放允许补齐。DP 同步图容量后，各副本可用剩余位置补充候选。
+现有 KDA 递归调用内部保留矩形缓冲，未验证位置的状态写入已禁用。
+
+**可选的 Auto K 联合模式**
+
+在 TP 服务上，DFlash2 支持同时使用 Auto K 和 Adaptive Verification。
+例如，下面的草稿推理目录采用 `DFlash2DraftModel`，块大小为 8，
+每次最多提议 7 个 token。目录中的 `dflash_config.target_layer_ids`
+使用从 0 开始的主模型层号。使用和主模型配套的推理配置与权重。
+
+```shell
+lmdeploy serve api_server "$TARGET" \
+  --backend pytorch --dtype auto --tp 4 --max-batch-size 128 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 \
+  --speculative-auto-k --enable-adaptive-verification \
+  --speculative-auto-k-profile '[[1,7],[32,7],[64,5],[128,3]]'
+```
+
+示例中的点只决定初始长度和要预热的草稿长度。调度器按活跃解码行数选择起点，
+使用实测的每行单位时间提交量比较不同长度。DFlash2 用主模型输出头生成候选，
+再根据锚点和前一个 token 计算条件概率。自适应验证可以只验证草稿的前缀，
+并保留该前缀对应的条件分布。验证长度可以小于最短的草稿候选长度。
+将最后两行动态选项一起移除即可使用固定 K=7。DCP 保持为 1。
+
+使用 compact 状态的 FP8 Flash 主模型和 BF16 DFlash2 草稿时，
+也可在单机 8 卡上运行 DP4、注意力 TP2 和 EP8。
+设置 `LMDEPLOY_DP_MASTER_ADDR=127.0.0.1` 和 `LMDEPLOY_DP_MASTER_PORT=9300`。
+把上例的 `--tp 4 --max-batch-size 128` 改为
+`--dp 4 --tp 2 --ep 8 --max-batch-size 32 --distributed-executor-backend ray`，
+通过路由器将请求分发到 4 个服务端口。配置示例 `[[1,7],[8,7],[16,5],[32,7]]`
+中的批量指单个副本的活跃解码行数，初始长度应按实际部署校准。
+
+显式启用 Auto K 时，每个注意力组只提供一份反馈。
+解码行数最多的副本决定草稿长度和验证模式。
+各副本采用同一验证长度，上限为所有活跃副本中最短的有效前缀。
+短请求可在相同轮次进入预填充，减少对解码图回放的打断，但可能增加首包延迟。
+其余已支持的 DP 布局仅支持固定 K。
 
 #### GLM-5.3
 
@@ -428,7 +494,7 @@ Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
 producer 和 consumer 应使用相同协议版本。
 
-DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
-（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
+DP/EP 使用 DP2/EP4/TP2、DP4/EP4/TP1 或 DP4/EP8/TP2，dense MLP TP 必须等于 attention TP
+（`mlp_tp_size` 分别为 2、1 或 2）。DCP 保持为 1。不支持 PCG、prefill microbatch、
 EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
 上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。

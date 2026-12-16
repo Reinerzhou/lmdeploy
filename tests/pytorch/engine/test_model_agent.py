@@ -18,6 +18,44 @@ from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 from lmdeploy.utils import FlattenedTensorBucket
 
 
+@pytest.mark.parametrize('backend,future', [('gloo', True), ('gloo', False), ('other', False)])
+@pytest.mark.parametrize('failed', [False, True])
+def test_dp_metadata_wait_preserves_backend_errors(monkeypatch, backend, future, failed):
+    from lmdeploy.pytorch.engine.model_agent import dp_utils
+
+    work = Mock()
+    work.is_completed.side_effect = [False, True]
+    if future:
+        completion = torch.futures.Future()
+        work.get_future.return_value = completion
+    else:
+        work.get_future.side_effect = RuntimeError('future unavailable')
+    if failed:
+        work.wait.side_effect = RuntimeError('gather failed')
+
+    def gather(out, row, group, async_op):
+        assert async_op and row.shape == (1, 3) and out.shape == (2, 3)
+        out.copy_(row)
+        if future:
+            asyncio.get_running_loop().call_soon(completion.set_result, out)
+        return work
+
+    monkeypatch.setattr(dp_utils.dist, 'get_backend', lambda group: backend)
+    monkeypatch.setattr(dp_utils.dist, 'all_gather_into_tensor', gather)
+
+    async def run():
+        step = dp_utils.DistGatherScalar([7, 5, 0], 2)
+        return await asyncio.wait_for(step.async_wait(), timeout=3)
+
+    if failed:
+        with pytest.raises(RuntimeError, match='gather failed'):
+            asyncio.run(run())
+    else:
+        assert asyncio.run(run()).tolist() == [[7, 5, 0]] * 2
+    assert work.get_future.called == (backend == 'gloo')
+    work.wait.assert_called_once()
+
+
 @pytest.mark.parametrize('history_len', [0, 7])
 @pytest.mark.parametrize('num_spec_tokens', [0, 1, 3])
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(

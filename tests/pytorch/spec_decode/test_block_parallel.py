@@ -78,9 +78,9 @@ def test_query_padding_real_cache_write_isolation(monkeypatch, width, inactive, 
 
 @pytest.mark.parametrize(('inactive', 'batch_bound'), [(False, 1), (False, 2), (True, 2)])
 @pytest.mark.parametrize('has_optional_fields', [False, True])
-@pytest.mark.parametrize('graph', [False, True])
+@pytest.mark.parametrize('mode', ['eager', 'padded', 'exact'])
 def test_block_query_physical_padding_and_metadata_ownership(
-        monkeypatch, inactive, batch_bound, has_optional_fields, graph):
+        monkeypatch, inactive, batch_bound, has_optional_fields, mode):
     width = 5  # Cross a kernel-block boundary; Q=N/N+1 layouts are covered below.
     monkeypatch.setattr(
         DPMeta, 'build',
@@ -114,22 +114,27 @@ def test_block_query_physical_padding_and_metadata_ownership(
         return inputs
 
     model = SimpleNamespace(
-        backend_config=SimpleNamespace(eager_mode=not graph),
+        backend_config=SimpleNamespace(eager_mode=mode == 'eager'),
         get_meta=lambda: graph_meta,
-        _get_capture_tokens=lambda n: 4,
+        _get_capture_tokens=lambda n: n if mode == 'exact' else 4,
         update_inputs=update)
     proposer = SimpleNamespace(
         model=model, specdecode_config=SimpleNamespace(mask_token_id=99))
     cache = SimpleNamespace(cache_config=SimpleNamespace(
         block_size=8, kernel_block_size=4, num_reserved_gpu_blocks=0))
     out = prepare_query(proposer, inp, cache)
-    bound = 4 if graph else batch_bound
+    bound = 4 if mode == 'padded' else batch_bound
     assert out.input_ids.shape == (1, bound * width)
     assert out.dp_meta.tp_sizes == [bound * width] * 2
     assert out.dp_meta is not meta and meta.tp_sizes == [12, 6]
     assert graph_meta.padding_batch_size == bound
     real = 0 if inactive else 1
     dummy = bound - real
+    if not dummy:
+        for name in ('input_ids', 'seq_length', 'history_lengths', 'target_position_ids', 'block_offsets'):
+            assert getattr(out, name) is getattr(inp, name)
+    else:
+        assert out.block_offsets is not inp.block_offsets
     assert out.input_ids.reshape(bound, width).tolist() == (
         [list(range(10, 10 + width))] * real + [[0] + [99] * (width - 1)] * dummy)
     assert out.target_position_ids.reshape(bound, width).tolist() == (
@@ -144,6 +149,12 @@ def test_block_query_physical_padding_and_metadata_ownership(
     assert out.block_offsets[real:].count_nonzero() == 0
     if real:
         torch.testing.assert_close(out.block_offsets[:real], inp.block_offsets)
+    if not dummy:
+        # Even an exact batch needs scratch pages if the source table is short.
+        short = inp.clone(block_offsets=inp.block_offsets[:, :1])
+        expanded = prepare_query(proposer, short, cache)
+        assert expanded.block_offsets.tolist() == [[30, 0]]
+        assert short.block_offsets.tolist() == [[30]]
 
 
 def test_block_metadata_exchange_preserves_ar_schema():

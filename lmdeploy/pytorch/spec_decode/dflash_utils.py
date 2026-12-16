@@ -251,6 +251,11 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     return True
 
 
+def supports_distributed_dflash2_auto_k(dist_config: DistConfig) -> bool:
+    """Return whether the profiled DFlash2 path supports this DP topology."""
+    return (dist_config.dp, dist_config.ep, dist_config.attn_tp) == (4, 8, 2)
+
+
 def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_config: Any) -> None:
     """Keep the first distributed DFlash2 contract local to attention TP.
 
@@ -263,8 +268,9 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or not target_config.is_gated_delta or not target_config.state_cache_is_indexed
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
-    if (dist_config.dp, dist_config.ep, dist_config.attn_tp) not in ((2, 4, 2), (4, 4, 1)):
-        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2 or DP4/EP4/TP1.')
+    topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
+    if topology not in ((2, 4, 2), (4, 4, 1)) and not supports_distributed_dflash2_auto_k(dist_config):
+        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1 or DP4/EP8/TP2.')
     if dist_config.mlp_tp != dist_config.attn_tp:
         raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
     import torch

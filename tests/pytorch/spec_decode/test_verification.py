@@ -200,6 +200,27 @@ def test_length_transitions_advance_only_verified_committed_prefix(device):
         inputs, extras, offsets = updated, next_extras, steps.sampling_delta.random_offsets
 
 
+@pytest.mark.parametrize('k', [0, 3, 5, 8])
+@pytest.mark.parametrize('with_output', [True, False])
+def test_retained_window_owns_padded_ids_and_preserves_target_dtype(k, with_output):
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecModelAgentStrategy
+    inputs = make_dummy_inputs(2, k + 1, True)
+    target = torch.tensor([1, 2], dtype=torch.int32)
+    draft = torch.arange(2 * k).reshape(2, k)
+    extra = ARSpecExtraInputs(output_draft_token_ids=draft, num_rejected_tokens=torch.tensor([k, 0]))
+    delta = SamplingInputsDelta(num_ignore_eos=torch.zeros(2), random_offsets=torch.zeros(2))
+    outputs = ARSpecModelAgentStrategy(8).make_extra_outputs(extra) if with_output else None
+    steps = ARSpecStepInputs(_num_spec_tokens=8)
+    steps.step_decode(inputs, extra, SimpleNamespace(clone=lambda: None), delta, target, None, outputs)
+    expected = torch.full((2, 9), -1, dtype=target.dtype)
+    expected[:, 0] = target
+    expected[:, 1:1 + k] = draft
+    if outputs is not None:
+        outputs.draft_token_ids.fill_(999)
+    torch.testing.assert_close(steps.model_inputs.input_ids.reshape(2, 9), expected)
+    assert steps.extra_inputs.output_draft_token_ids.shape == (2, k)
+
+
 def test_reindex_and_merge_keep_full_candidate_capacity():
     inputs, extras = make_inputs()
     execution, _ = select_verification_inputs(inputs, extras, 1)

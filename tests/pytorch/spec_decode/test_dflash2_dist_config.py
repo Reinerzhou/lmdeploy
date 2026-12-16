@@ -17,10 +17,11 @@ def pair():
     return target, draft
 
 
-@pytest.mark.parametrize('dp,tp', [(2, 2), (4, 1)])
-def test_flash_distributed_admission(dp, tp):
+@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2)])
+def test_flash_distributed_admission(dp, ep, tp):
     target, draft = pair()
-    dist = DistConfig(dp=dp, ep=4, tp=tp, mlp_tp=tp)
+    dist = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp)
+    assert dist.world_size == ep == dp * dist.attn_tp
     validate_dflash2_dist_config(target, draft, dist)
 
 
@@ -50,12 +51,45 @@ def test_flash_distributed_rejects_unqualified_pair(object_name, field, value):
 @pytest.mark.parametrize('dist,message', [
     (DistConfig(dp=2, ep=4, tp=2, mlp_tp=4), 'dense MLP'),
     (DistConfig(dp=4, ep=4, tp=1, mlp_tp=4), 'dense MLP'),
+    (DistConfig(dp=4, ep=8, tp=2, mlp_tp=8), 'dense MLP'),
+    (DistConfig(dp=8, ep=8, tp=1), 'currently supports'),
     (DistConfig(dp=2, ep=2, tp=1), 'currently supports'),
     (DistConfig(dp=1, ep=4, tp=4), 'currently supports'),
 ])
 def test_flash_distributed_rejects_cross_replica_dense_collectives(dist, message):
     with pytest.raises(ValueError, match=message):
         validate_dflash2_dist_config(*pair(), dist)
+
+
+@pytest.mark.parametrize('dp,ep,tp,allowed', [(1, 1, 4, True), (4, 8, 2, True), (4, 4, 1, False),
+                                               (2, 4, 2, False), (8, 8, 1, False)])
+def test_dynamic_topology_before_loading(monkeypatch, tmp_path, dp, ep, tp, allowed):
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.backends.cuda import attention
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+    from lmdeploy.pytorch.spec_decode import config as module
+
+    def load(**kwargs):
+        assert allowed
+        dist = kwargs['dist_config']
+        assert (dist.dp, dist.ep, dist.attn_tp, dist.mlp_tp) == (dp, ep, tp, tp)
+        cfg = SimpleNamespace(architectures=['DFlash2DraftModel'], head_dim=128)
+        return SimpleNamespace(model_config=SimpleNamespace(hf_config=cfg))
+
+    monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', load)
+    monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
+    spec = SpeculativeConfig(method='dflash', model=str(tmp_path), num_speculative_tokens=7, auto_k=True,
+                             enable_adaptive_verification=True, auto_k_profile=[[1, 7], [16, 5]])
+    engine = PytorchEngineConfig(dp=dp, ep=ep, tp=tp, distributed_executor_backend='ray')
+    args = ('target', spec, engine, CacheConfig(32, 64, 0, 8), ConfigBuilder.build_dist_config(engine))
+    if not allowed:
+        with pytest.raises(ValueError, match='auto_k_profile requires'):
+            module.build_specdecode_config(*args)
+    else:
+        out = module.build_specdecode_config(*args)
+        assert out.model_config.hf_config.adaptive_verification and out.auto_k
+        assert out.auto_k_profile == spec.auto_k_profile
 
 
 @pytest.mark.parametrize('architecture', ['DFlashDraftModel', 'DFlash2DraftModel'])

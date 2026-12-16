@@ -38,25 +38,32 @@ def build_specdecode_config(target_model,
     specdecode_config = None
     if speculative_config is not None:
         profile = getattr(speculative_config, 'auto_k_profile', None)
-        if profile is not None and (dist_config.dp != 1 or dist_config.ep != 1):
-            raise ValueError('auto_k_profile requires DP=EP=1.')
         schedule = speculative_config.num_speculative_tokens_per_batch_size
         dynamic = (schedule is not None or speculative_config.enable_adaptive_verification
                    or speculative_config.auto_k or speculative_config.verification_batch_sizes is not None
                    or speculative_config.draft_batch_sizes is not None)
         if dynamic:
-            # A block proposer can use a single synchronized query across EP ranks.
+            # DFlash2 can keep the proposal width fixed while varying the
+            # target's per-request query lengths.
+            from .dflash_utils import supports_distributed_dflash2_auto_k
+            distributed = dist_config.dp != 1 or dist_config.ep != 1
+            distributed_dflash = (speculative_config.method == 'dflash'
+                                  and speculative_config.enable_adaptive_verification
+                                  and supports_distributed_dflash2_auto_k(dist_config))
+            if profile is not None and distributed and not distributed_dflash:
+                raise ValueError('auto_k_profile requires DP=EP=1 or DFlash2 with DP4/EP8/TP2.')
             distributed_dspark = (speculative_config.method == 'dspark' and dist_config.dp == dist_config.ep
                                    and dist_config.dp > 1 and dist_config.attn_tp == 1
                                    and speculative_config.auto_k and speculative_config.enable_adaptive_verification)
             if (engine_config.device_type != 'cuda' or dist_config.dcp != 1
-                    or ((dist_config.dp != 1 or dist_config.ep != 1) and not distributed_dspark)
+                    or (distributed and not (distributed_dspark or distributed_dflash))
                     or engine_config.enable_microbatch
                     or engine_config.enable_return_routed_experts
                     or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
                     or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('Batch verification requires CUDA MTP or DSpark with DP=EP=DCP=1 '
-                                 '(or TP1 DP=EP DSpark with Auto K and adaptive verification) and without '
+                raise ValueError('Batch verification requires CUDA MTP, DFlash2 or DSpark with DP=EP=DCP=1 '
+                                 '(or TP1 DP=EP DSpark with Auto K or DP4/EP8/TP2 DFlash2 with adaptive verification) '
+                                 'and without '
                                  'ReplaySSM, microbatch, routed-expert output, or KV transfer.')
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
@@ -97,6 +104,8 @@ def build_specdecode_config(target_model,
         if dynamic:
             specdecode_config.num_speculative_tokens_per_batch_size = schedule
             specdecode_config.enable_adaptive_verification = speculative_config.enable_adaptive_verification
+            if speculative_config.method == 'dflash':
+                specdecode_config.model_config.hf_config.adaptive_verification = True
             if speculative_config.enable_adaptive_verification and speculative_config.method == 'dspark':
                 specdecode_config.model_config.hf_config.adaptive_verification = True
                 specdecode_config.dspark = replace(specdecode_config.dspark, dynamic_verify_policy='adaptive')
@@ -118,6 +127,8 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        if dynamic and not is_dflash2(specdecode_config.model_config.hf_config):
+            raise ValueError('Dynamic dflash requires a DFlash2DraftModel checkpoint.')
         if is_dflash2(specdecode_config.model_config.hf_config):
             if engine_config.empty_init:
                 raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')

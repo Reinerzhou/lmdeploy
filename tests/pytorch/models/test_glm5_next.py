@@ -12,7 +12,22 @@ from lmdeploy.pytorch.consts import (
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration
+from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration, Glm5NextQKVConv1d
+
+
+def test_tp4_fp32_convolution_shards(monkeypatch):
+    """FP32 Q/K/V weights must keep precision and channel order on every
+    rank."""
+    weights = torch.arange(3 * 4 * 8 * 4, dtype=torch.float32).reshape(3, 32, 1, 4) / 1024 + 1
+    assert not torch.equal(weights, weights.bfloat16().float())
+    for rank in range(4):
+        monkeypatch.setattr('lmdeploy.pytorch.models.glm5_next.get_tp_world_rank',
+                            lambda _, rank=rank: (4, rank))
+        conv = Glm5NextQKVConv1d(8, 4, device='cpu')
+        for shard, weight in zip('qkv', weights):
+            conv.weight.weight_loader(conv.weight, weight, shard)
+        expected = weights[:, 8 * rank:8 * (rank + 1)].reshape(24, 1, 4)
+        torch.testing.assert_close(conv.weight, expected, rtol=0, atol=0)
 
 
 def test_mixed_decode_reuses_prefill_graph_key():

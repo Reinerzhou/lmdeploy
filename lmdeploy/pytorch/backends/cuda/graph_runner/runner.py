@@ -172,6 +172,11 @@ class CUDAGraphRunner(GraphRunner):
                 return size
         assert False, f'Unsupported batch_size={batch_size}'
 
+    def _packed_tokens(self, context, batch_size):
+        from lmdeploy.pytorch.spec_decode.packed_verification import capture_sizes, padded_tokens
+        width = context.ssm_state_meta.output_state_ids.shape[1]
+        return padded_tokens(capture_sizes(self.get_capture_batch_sizes(), width), batch_size)
+
     def get_graph_key(self, input_ids: torch.Tensor, position_ids: torch.Tensor, past_key_values: list,
                       attn_metadata: TritonAttentionMetadata, inputs_embeds: torch.Tensor, **kwargs):
         """Get graph key."""
@@ -181,12 +186,17 @@ class CUDAGraphRunner(GraphRunner):
         meta = self.get_meta()
         enable_microbatch = get_step_ctx_manager().current_context().enable_microbatch
         query_len = input_ids.size(1) // batch_size
-        if meta.padding_batch_size is None:
+        packed = getattr(context, 'packed_q_lengths', None) is not None
+        if packed:
+            batch_size = self._packed_tokens(context, meta.padding_batch_size or batch_size)
+        elif meta.padding_batch_size is None:
             batch_size = self._get_capture_tokens(batch_size)
         else:
             batch_size = self._get_capture_tokens(meta.padding_batch_size)
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
         graph_key += self.model.get_cudagraph_extra_key(**kwargs)
+        if packed:
+            graph_key += ('packed',)
         return graph_key
 
     def _prepare_inputs(self, **kwargs):
@@ -335,7 +345,10 @@ class CUDAGraphRunner(GraphRunner):
             padding_batch_size = meta.padding_batch_size
             batch_size = inputs.seq_length.size(0)
             query_len = inputs.input_ids.numel() // batch_size
-            tp_size = self._get_capture_tokens(padding_batch_size) * query_len
+            if getattr(inputs, 'packed_q_lengths', None) is not None:
+                tp_size = self._packed_tokens(inputs, padding_batch_size)
+            else:
+                tp_size = self._get_capture_tokens(padding_batch_size) * query_len
             dp_meta.sync_tp_size(tp_size)
         return inputs
 

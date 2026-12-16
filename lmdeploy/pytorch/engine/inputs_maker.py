@@ -824,7 +824,9 @@ class InputsMakerAsync:
         self.config = config
         self.spec_decoding = config.spec_decoding
         if config.auto_k_capacity is not None:
-            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity, config.auto_k_profile)
+            spec = getattr(executor, 'specdecode_config', None)
+            self.auto_speculation = AutoSpeculativePolicy(config.auto_k_capacity, config.auto_k_profile,
+                                                         dflash=getattr(spec, 'method', None) == 'dflash')
         self.kernel_blocks_per_kv = config.block_size // config.kernel_block_size
         self.kernel_block_arange = torch.arange(self.kernel_blocks_per_kv, dtype=self.torch_int_dtype)
 
@@ -1697,8 +1699,37 @@ class InputsMakerAsync:
         num_ready = scheduler.num_ready()
         num_running = scheduler.num_running()
         max_batches = self.config.max_batches
-        if num_ready + num_running < max_batches * 0.5:
-            return True
+        active = num_ready + num_running
+        # One replica's prefill pushes the whole EP step off the decode
+        # graph. Align short refills using the existing worker round hint.
+        # Never wait on other replicas: the local decode count also caps
+        # deferral if a prefetched round is stale or absent.
+        upcoming = getattr(self, '_next_dp_round', None)
+        if (upcoming is not None and self.config.dp > 1 and self.config.auto_k_profile
+                and not self._interleaved_prefill_enabled() and active >= 3):
+            busy = active >= max_batches * 0.5
+            if not busy and (len(waiting) > min(8, active // 2)
+                             or 2 * token_count >= self.config.max_prefill_token_num):
+                return True
+            # Busy replicas normally wait a full prefill interval. Admit
+            # them sooner, before independently filling the token budget
+            # would pull them out of phase. Keep both periods aligned.
+            period = min(8, self.config.prefill_interval) if busy else 4
+            if upcoming % period == 0 or self._decode_count >= period - 1:
+                return True
+            self._decode_count += 1
+            return False
+        if active < max_batches * 0.5:
+            # A single short arrival can otherwise interrupt almost every
+            # speculative decode. Let nearby arrivals share the prefill, but
+            # keep the interval guard above and never wait for more work
+            # when the decode batch is small or a long prompt is pending.
+            coalesce = (self.config.auto_k_profile and not self._interleaved_prefill_enabled()
+                        and active >= 8 and self._decode_count < 3
+                        and len(waiting) < min(8, active // 2)
+                        and 2 * token_count < self.config.max_prefill_token_num)
+            if not coalesce:
+                return True
 
         # Interleaving counts decode after the executor accepts the submission.
         if not self._interleaved_prefill_enabled():
@@ -1723,7 +1754,7 @@ class InputsMakerAsync:
         if self.auto_speculation is not None and next_running:
             # A prefill batch counts new arrivals, not the decode batch they
             # will join. A short initial draft can cap every row of a shared
-            # verification graph. Let adaptive DSpark trim the first window
+            # verification graph. Let the block proposer trim the first window
             # once the merged batch and its confidence scores are available.
             if inputs is None or (inputs.is_decoding and not inputs.is_dummy):
                 k, full = self.auto_speculation.select_step(len(next_running))
@@ -1732,7 +1763,7 @@ class InputsMakerAsync:
                     forward_inputs['speculative_full_window'] = True
             elif not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk):
                 spec = self.executor.specdecode_config
-                if spec.method == 'dspark' and spec.enable_adaptive_verification:
+                if spec.method in ('dspark', 'dflash') and spec.enable_adaptive_verification:
                     forward_inputs['speculative_k'] = spec.num_speculative_tokens
                 else:
                     forward_inputs['speculative_k'] = self.auto_speculation.prefill_length(len(next_running))
@@ -1763,6 +1794,8 @@ class InputsMakerAsync:
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
+        elif getattr(self, '_next_dp_round', None) is not None:
+            self._advance_dp_round(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
         if trace_batch is not None:
@@ -1771,13 +1804,19 @@ class InputsMakerAsync:
             forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
 
-    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
-        """Charge real work only after the executor accepts the forward."""
+    def _advance_dp_round(self, inputs: ModelInputs | None) -> bool:
+        """Drop the estimate if a dummy might have been an all-dummy poll."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
             self._next_dp_round = None
-            return
+            return False
         if self._next_dp_round is not None:
             self._next_dp_round += 1
+        return True
+
+    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
+        """Charge real work only after the executor accepts the forward."""
+        if not self._advance_dp_round(inputs):
+            return
         if self._last_forward_kind == 'decode':
             self._decode_turn_pending = False
             waiting = self.scheduler.has_waiting()

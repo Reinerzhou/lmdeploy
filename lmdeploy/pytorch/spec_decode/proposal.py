@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import torch
 
@@ -29,6 +29,8 @@ class CandidateProposal:
     def select(self, indices):
         """Index every present field identically; basic indexing may retain
         storage views."""
+        if indices is Ellipsis:
+            return self
         return type(self)(**{f.name: (getattr(self, f.name)[indices] if getattr(self, f.name) is not None else None)
                             for f in fields(self)})
 
@@ -37,8 +39,28 @@ class CandidateProposal:
         presence."""
         if (self.sequence_ids is None) != (other.sequence_ids is None):
             raise RuntimeError('Cannot merge DFlash2 proposal rows with missing sequence identity.')
-        return type(self)(**{f.name: (torch.cat([getattr(self, f.name), getattr(other, f.name)])
+        width = max(self.selected_ids.size(1), other.selected_ids.size(1))
+        left, right = self._pad(width), other._pad(width)
+        return type(self)(**{f.name: (torch.cat([getattr(left, f.name), getattr(right, f.name)])
                                      if getattr(self, f.name) is not None else None) for f in fields(self)})
+
+    def _pad(self, width):
+        """Align q with a retained batch while keeping the suffix invalid."""
+        missing = width - self.selected_ids.size(1)
+        if not missing:
+            return self
+        pad = torch.nn.functional.pad
+        return replace(self, candidate_ids=pad(self.candidate_ids, (0, 0, 0, missing)),
+                       candidate_probs=pad(self.candidate_probs, (0, 0, 0, missing)),
+                       selected_ids=pad(self.selected_ids, (0, missing), value=-1))
+
+    def prefix(self, width):
+        """Read the same conditional distributions as the verified draft
+        IDs."""
+        if not 0 <= width <= self.selected_ids.size(1):
+            raise ValueError('DFlash2 verification exceeds its retained proposal.')
+        return replace(self, candidate_ids=self.candidate_ids[:, :width],
+                       candidate_probs=self.candidate_probs[:, :width], selected_ids=self.selected_ids[:, :width])
 
     def validate(self, draft_ids, input_ids, positions, sequence_ids=None):
         """Validate all rows and their token, anchor and position identities.

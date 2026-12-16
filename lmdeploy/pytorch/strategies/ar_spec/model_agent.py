@@ -44,6 +44,10 @@ class ARSpecExtraInputs(ExtraInputs):
     preserve_drafts: bool = False
     mixed_draft_lengths: bool = False
     draft_features: torch.Tensor | None = None
+    # Owner-only predictions survive reindexing. Layout belongs only to
+    # this step, and is shared by the TP peers for draft KV materialization.
+    draft_confidence: Any = None
+    verification_layout: Any = None
     # A lower bound on valid columns after merging different widths. Zero
     # is conservative for mixed inputs with no known padding boundary.
     common_draft_length: int = 0
@@ -84,6 +88,7 @@ class ARSpecExtraInputs(ExtraInputs):
             return ARSpecExtraInputs(output_draft_token_ids=live.output_draft_token_ids,
                                      num_rejected_tokens=live.num_rejected_tokens,
                                      proposal=live.proposal, draft_features=live.draft_features,
+                                     draft_confidence=live.draft_confidence,
                                      preserve_drafts=live.preserve_drafts,
                                      mixed_draft_lengths=live.mixed_draft_lengths,
                                      common_draft_length=common)
@@ -108,6 +113,9 @@ class ARSpecExtraInputs(ExtraInputs):
 
             return ARSpecExtraInputs(
                 output_draft_token_ids=merge_rows(left, right, -1),
+                proposal=proposal,
+                draft_confidence=(self.draft_confidence.merge(other.draft_confidence)
+                                  if self.draft_confidence is not None else None),
                 draft_features=(merge_rows(self.draft_features, other.draft_features, 0)
                                 if self.draft_features is not None else None),
                 preserve_drafts=True,
@@ -116,6 +124,8 @@ class ARSpecExtraInputs(ExtraInputs):
                                      or left.size(1) != right.size(1)),
                 num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]))
         width = min(left.size(1), right.size(1))
+        if proposal is not None and left.size(1) != right.size(1):
+            proposal = proposal.prefix(width)
         draft_ids = torch.cat([left[:, :width], right[:, :width]], dim=0)
         rejected = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
         return ARSpecExtraInputs(output_draft_token_ids=draft_ids,
@@ -123,9 +133,9 @@ class ARSpecExtraInputs(ExtraInputs):
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""
-        return self.select_rows(delta.indices)
+        return self.select_rows(delta.indices, getattr(delta, 'indice_cpu', None))
 
-    def select_rows(self, indices):
+    def select_rows(self, indices, cpu_indices=None):
         """Gather the retained proposal state in the same order as its
         requests."""
         output_draft_token_ids = self.output_draft_token_ids[indices]
@@ -135,6 +145,8 @@ class ARSpecExtraInputs(ExtraInputs):
         return ARSpecExtraInputs(preserve_drafts=self.preserve_drafts, mixed_draft_lengths=self.mixed_draft_lengths,
                                  common_draft_length=self.common_draft_length,
                                  draft_features=features,
+                                 draft_confidence=(self.draft_confidence.select(indices, cpu_indices)
+                                                   if self.draft_confidence is not None else None),
                                  output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
                                  output_token_ids=output_token_ids,
@@ -233,6 +245,10 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         """Slice outputs."""
         target_logits = model_outputs['logits'][0]
         return extra_inputs.clone(
+            # The selector already detached q from its replay buffers.
+            # Verification only reads this prefix and clears the reference
+            # on consumption. Avoid cloning all its tensors a second time.
+            proposal=extra_inputs.proposal,
             target_hidden_states=model_outputs.get('hidden_states'),
             target_position_ids=model_outputs.get('position_ids', None),
             target_inputs_embeds=model_outputs.get('target_inputs_embeds', None),

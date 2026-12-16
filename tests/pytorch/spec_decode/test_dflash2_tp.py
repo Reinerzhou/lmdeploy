@@ -16,7 +16,7 @@ from torch import nn
 from torch.nn import functional as F
 
 
-def _worker(rank, world, rendezvous):
+def _worker(rank, world, rendezvous, dynamic):
     from lmdeploy.pytorch.backends.communicator import DeviceCommunicator
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
@@ -44,7 +44,7 @@ def _worker(rank, world, rendezvous):
             head.tp, head.tp_group, head.all_reduce = world, dist.group.WORLD, world > 1
             head.vocab_size, head._logits_gather_workspace = 11, None
             head._communicator = DeviceCommunicator(dist.group.WORLD)
-            cfg = SimpleNamespace(hidden_size=8, vocab_size=11,
+            cfg = SimpleNamespace(hidden_size=8, vocab_size=11, adaptive_verification=dynamic,
                                   dflash_config={'selector_rank': 3, 'selector_top_k': 4})
             selector = CandidateSelector(cfg, dtype=torch.float32)
             for parameter in selector.parameters():
@@ -56,18 +56,22 @@ def _worker(rank, world, rendezvous):
                 return selector.select(*args)
 
             draft.select_proposal = select
-            proposer = DFlash(SimpleNamespace(num_speculative_tokens=3, mask_token_id=10,
+            proposer = DFlash(SimpleNamespace(num_speculative_tokens=7 if dynamic else 3, mask_token_id=10,
                                                target_layer_ids=(0,), model_config=None), device='cpu')
+            proposer.adaptive_verification = dynamic
             proposer.model = draft
             proposer.target_model = SimpleNamespace(get_logits=head)
             proposer._materialize_context = lambda *args: None
-            for step, batch in enumerate((3, 1, 2)):
+            # The next proposal width can differ from the current target
+            # width. Include a TP4 refill after a short verification.
+            cases = ((3, 7), (1, 3), (2, 5), (3, 1), (2, 7)) if dynamic else ((3, 3), (1, 3), (2, 3))
+            for step, (batch, k) in enumerate(cases):
                 torch.manual_seed(1000 + step)  # owner-only selection advances its CPU reference RNG
-                hidden = torch.randn(1, batch * 4, 8)
+                hidden = torch.randn(1, batch * (k + 1), 8)
                 anchors = torch.arange(batch) + step
                 positions = torch.full((batch,), 7 + step, dtype=torch.long)
                 inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=torch.full((batch,), 4))
-                query = SimpleNamespace(seq_length=torch.full((batch,), 4), history_lengths=positions,
+                query = SimpleNamespace(seq_length=torch.full((batch,), k + 1), history_lengths=positions,
                                         dp_meta=None, ssm_state_meta=None)
                 proposer._prepare_context_materialization = lambda *args: (None, None, None, None)
                 proposer._build_query_inputs = lambda *args, **kwargs: query
@@ -75,30 +79,35 @@ def _worker(rank, world, rendezvous):
                 extra = ARSpecExtraInputs(next_token_ids=anchors)
                 sampling = SimpleNamespace(temperature=None, max_top_k=1, has_greedy=True,
                                            random_seeds=None, random_offsets=None, sequence_ids=torch.arange(batch))
-                output = asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling))
+                output = asyncio.run(proposer.propose_block(inputs, extra, object(), sampling_inputs=sampling,
+                                                            num_draft_tokens=k if dynamic else None))
                 dist.broadcast(output, src=0)
-                mask_hidden = hidden.reshape(batch, 4, 8)[:, 1:]
+                mask_hidden = hidden.reshape(batch, k + 1, 8)[:, 1:]
                 expected_logits = F.linear(mask_hidden, full_weight[:11])
-                expected, _, _ = selector.select(mask_hidden, expected_logits, anchors, torch.ones(batch),
-                                                  torch.ones(batch, dtype=torch.bool))
-                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                expected = selector.select(mask_hidden, expected_logits, anchors, torch.ones(batch),
+                                           torch.ones(batch, dtype=torch.bool))
+                torch.testing.assert_close(output, expected[0], rtol=0, atol=0)
+                if dynamic:
+                    assert extra.draft_features.shape == (batch, k)
+                    if rank == 0:
+                        torch.testing.assert_close(extra.draft_features, expected[3])
                 if rank == 0:
                     assert extra.proposal is not None
                     extra.proposal.validate(output, anchors[:, None], positions, sampling.sequence_ids)
-                    torch.testing.assert_close(extra.proposal.dense(11).sum(-1), torch.ones(batch, 3))
+                    torch.testing.assert_close(extra.proposal.dense(11).sum(-1), torch.ones(batch, k))
                 else:
                     assert extra.proposal is None
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize('world', [1, 2])
-def test_dflash2_tp_head_collective_and_owner_q(tmp_path, world):
+@pytest.mark.parametrize('world,dynamic', [(1, False), (2, False), (4, True)])
+def test_dflash2_tp_head_collective_and_owner_q(tmp_path, world, dynamic):
     rendezvous = (tmp_path / 'gloo-store').as_uri()
-    mp.spawn(_worker, args=(world, rendezvous), nprocs=world, join=True)
+    mp.spawn(_worker, args=(world, rendezvous, dynamic), nprocs=world, join=True)
 
 
-def _dp_worker(rank, rendezvous, tp, width):
+def _dp_worker(rank, rendezvous, tp, width, world=4):
     """Production host gather/query/proposer/head, with a tiny CPU backbone."""
     from lmdeploy.pytorch.backends.communicator import DeviceCommunicator
     from lmdeploy.pytorch.config import DistConfig
@@ -107,6 +116,7 @@ def _dp_worker(rank, rendezvous, tp, width):
     from lmdeploy.pytorch.model_inputs import ModelInputs
     from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector
     from lmdeploy.pytorch.nn.embedding import ParallelLMHead
+    from lmdeploy.pytorch.spec_decode.adaptive_verification import AdaptiveVerification, DistributedVerification
     from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
     from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.proposers.base import ProposalContext
@@ -114,12 +124,12 @@ def _dp_worker(rank, rendezvous, tp, width):
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
     torch.set_num_threads(1)
-    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=4,
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=world,
                             timeout=timedelta(seconds=60))
-    groups = [dist.new_group(list(range(start, start + tp))) for start in range(0, 4, tp)]
+    groups = [dist.new_group(list(range(start, start + tp))) for start in range(0, world, tp)]
     dp_rank, local_rank = divmod(rank, tp)
     group = DistGroup(rank=local_rank, cpu_group=groups[dp_rank], gpu_group=groups[dp_rank])
-    cfg = DistConfig(tp=tp, dp=4 // tp, ep=4)
+    cfg = DistConfig(tp=tp, dp=world // tp, ep=world, mlp_tp=tp)
     ctx = DistContext(rank=rank, dist_config=cfg, attn_tp_group=group, tp_group=group,
                       cpu_group=dist.group.WORLD)
     try:
@@ -158,9 +168,20 @@ def _dp_worker(rank, rendezvous, tp, width):
 
             def shared_head(hidden):
                 calls.append('head')
-                return head(hidden)
+                if world == 8:
+                    assert hidden.shape == (1, (batch if active else 1) * length, 8)
+                gathered = head(hidden)
+                torch.testing.assert_close(gathered, F.linear(hidden, weight)[..., :11])
+                return gathered
 
-            proposer.target_model = SimpleNamespace(get_logits=shared_head)
+            proposer.target_model = SimpleNamespace(get_logits=shared_head, lm_head=head)
+            proposer.specdecode_config.dist_config = cfg
+            proposer.local_draft_head = proposer._has_local_dflash2_head()
+            assert proposer.local_draft_head == (world == 8)
+            if world == 8:
+                head.tp_group = dist.group.WORLD
+                assert not proposer._has_local_dflash2_head()
+                head.tp_group = group.gpu_group
             def materialize(inputs, hidden, cache):
                 from lmdeploy.pytorch.spec_decode.block_parallel import context_inputs
                 assert context_inputs(inputs).dp_meta is None and inputs.state_offsets is None
@@ -177,12 +198,21 @@ def _dp_worker(rank, rendezvous, tp, width):
             agent.spec_agent.get_padding_batch_size = lambda n: n
             agent.patched_model = draft
             cache = SimpleNamespace(cache_config=SimpleNamespace(block_size=64, kernel_block_size=64))
+            if world == 8:
+                policy = AdaptiveVerification(width - 1)
+                policy.costs.use_graphs = True
+                for size in range(1, width + 1):
+                    policy.costs.target[2, size] = 1 + size * .01
+                    policy.costs.context[2, size] = .1
+                for size in (6, 8):
+                    policy.costs.draft[2, size] = .5
+                    policy.costs.projection[2, size] = .25
             # Mixed phase, all decode graph bucket, empty replica, all non-last
             # chunks, then refill: no stale q survives a no-query step.
             for step, kinds in enumerate((('decode', 'nonlast'), ('decode', 'decode'),
                                            ('last', 'dummy'), ('nonlast', 'nonlast'),
                                            ('scoring', 'decode'), ('decode', 'last'))):
-                if tp == 1:
+                if cfg.dp == 4:
                     kinds = kinds + (('decode', 'decode') if kinds == ('decode', 'decode') else
                                      ('nonlast', 'nonlast') if kinds == ('nonlast', 'nonlast') else
                                      ('dummy', 'scoring'))
@@ -197,7 +227,25 @@ def _dp_worker(rank, rendezvous, tp, width):
                 if kind == 'scoring':
                     inputs.logits_indices = torch.tensor([0])
                     inputs.seq_logit_length = torch.ones(batch, dtype=torch.long)
-                inputs, _ = asyncio.run(agent._prepare_dp_v1(inputs))
+                # Also run the EP8 fixed baseline before switching to
+                # full K=5, prefill K=7, then adaptive K=5 and K=7.
+                verification = None
+                length = width - 1
+                if world == 8 and step:
+                    selector.adaptive_verification = proposer.adaptive_verification = True
+                    extra = ARSpecExtraInputs(output_draft_token_ids=inputs.input_ids.view(batch, width)[:, 1:])
+                    if local_rank == 0 and inputs.is_decoding:
+                        extra.draft_features = torch.full((batch, width - 1), 40.)
+                    length = 5 if step in (1, 4) else 7
+                    vote = length if local_rank == 0 else 12 - length
+                    verification = DistributedVerification.prepare(
+                        inputs, extra, vote, policy, SimpleNamespace(method='dflash'),
+                        owner=local_rank == 0, full_window=step == 1)
+                inputs, _ = asyncio.run(agent._prepare_dp_v1(inputs, verification))
+                if verification is not None:
+                    assert verification.proposal == length
+                    assert inputs.max_q_seqlen == (6 if step == 1 else width)
+                    assert verification.extra.draft_length == length
                 original_meta = inputs.dp_meta
                 assert original_meta.block_plan.global_is_decoding == all(k == 'decode' for k in kinds)
                 assert inputs.is_decoding == (kind == 'decode')
@@ -205,31 +253,50 @@ def _dp_worker(rank, rendezvous, tp, width):
                     inputs = inputs.clone(is_dummy=True)
                 active = kind in ('decode', 'last')
                 extra = ARSpecExtraInputs(next_token_ids=torch.zeros(batch, dtype=torch.long),
-                                          target_hidden_states=torch.ones(1, batch * width, 8))
+                                          target_hidden_states=torch.ones(1, inputs.input_ids.numel(), 8))
                 sampling = SimpleNamespace(temperature=None, max_top_k=1, has_greedy=True,
                     random_seeds=None, random_offsets=None, sequence_ids=torch.arange(batch),
                     session_ctx=None, response_formats=None) if active and local_rank == 0 else None
                 def forward(query, **kwargs):
                     calls.append('backbone')
+                    assert query.max_q_seqlen == length + 1
                     assert query.dp_meta is not original_meta
                     assert query.is_decoding  # local FA3 block attention, not global target phase
                     real = batch if active else 0
                     assert not query.block_offsets[real:].count_nonzero()
-                    return dict(hidden_states=torch.ones(1, query.input_ids.numel(), 8))
+                    hidden = torch.arange(query.input_ids.numel() * 8).view(1, -1, 8).float() / 128
+                    return dict(hidden_states=hidden)
                 proposer._forward = forward
                 calls.clear()
-                output = asyncio.run(proposer.propose(inputs, extra, sampling, ProposalContext(cache_engine=cache)))
+                budget = verification.proposal if verification is not None else None
+                output = asyncio.run(proposer.propose(inputs, extra, sampling, ProposalContext(cache, budget)))
                 query_ready = any(k in ('decode', 'last') for k in kinds)
                 assert calls.count('head') == int(query_ready)
                 assert calls.count('backbone') == int(query_ready)
                 assert calls.count('context') == 1
                 assert calls.count('selector') == int(active and local_rank == 0)
                 assert (output.proposal is not None) == (active and local_rank == 0)
-                assert output.output_draft_token_ids.shape == (batch, width - 1)
+                assert output.output_draft_token_ids.shape == (batch, length)
+                if active and verification is not None:
+                    assert output.draft_features.shape == (batch, length)
+                    if local_rank:
+                        assert not output.draft_features.any()
                 if output.proposal is not None:
                     assert output.proposal.valid.all()
                     assert output.proposal.sequence_ids.tolist() == list(range(batch))
-                assert original_meta.dp_batches == [2] * tp + [1] * (4 - tp)
+                    if world == 8:
+                        # Unpadded, unsharded reference with distinct masks
+                        # for each row. The proposal and q must both match.
+                        masks = torch.arange(batch * (length + 1) * 8).view(batch, -1, 8).float()[:, 1:] / 128
+                        logits = F.linear(masks, weight)[..., :11]
+                        ref = selector.select(masks, logits, extra.next_token_ids,
+                                              torch.ones(batch), torch.ones(batch, dtype=torch.bool))
+                        torch.testing.assert_close(output.output_draft_token_ids, ref[0])
+                        torch.testing.assert_close(output.proposal.candidate_ids, ref[1])
+                        torch.testing.assert_close(output.proposal.candidate_probs, ref[2])
+                        if verification is not None:
+                            torch.testing.assert_close(output.draft_features, ref[3])
+                assert original_meta.dp_batches == [2] * tp + [1] * (world - tp)
     finally:
         dist.destroy_process_group()
 
@@ -238,3 +305,7 @@ def _dp_worker(rank, rendezvous, tp, width):
 @pytest.mark.parametrize('width', [3, 8])
 def test_dflash2_dp_mixed_collectives_and_real_owner_q(tmp_path, tp, width):
     mp.spawn(_dp_worker, args=((tmp_path / 'dp-gloo-store').as_uri(), tp, width), nprocs=4, join=True)
+
+
+def test_dflash2_dp4_tp2_ep8_dynamic_collectives(tmp_path):
+    mp.spawn(_dp_worker, args=((tmp_path / 'ep8-gloo-store').as_uri(), 2, 8, 8), nprocs=8, join=True)
