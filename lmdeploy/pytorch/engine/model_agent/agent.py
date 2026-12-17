@@ -1642,6 +1642,8 @@ class BaseModelAgent:
 
             return
 
+        # Postprocessing replaces the stopping criteria. Prefetched rows may already be exhausted.
+        remaining = stopping_criteria.num_appendable_ids if fit_features is not None else None
         if groups is None:
             (inputs, extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output,
              model_metas) = await self._generation_outputs(inputs, output, extra_inputs, sampling_inputs,
@@ -1657,8 +1659,7 @@ class BaseModelAgent:
         if lengths is not None and self.need_output:
             batched_output.verified_lengths = torch.from_numpy(lengths)
             if fit_features is not None:
-                accepted = (batched_output.next_token_ids >= 0).sum(-1).cpu().numpy() - 1
-                self.adaptive.observe(fit_features, lengths, accepted)
+                self.adaptive.observe_output(fit_features, lengths, batched_output, remaining)
 
         if timer is not None:
             timer.end.record()

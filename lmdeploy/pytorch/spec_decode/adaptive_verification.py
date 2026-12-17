@@ -165,6 +165,16 @@ class AdaptiveVerification:
         score = self.slope * features + self.bias[:features.shape[1]]
         return np.where(np.isfinite(features), 1 / (1 + np.exp(-np.clip(score, -40, 40))), 0.)
 
+    def observe_output(self, features, verified, output, remaining):
+        """Limit training labels to the emitted prefix."""
+        accepted = (output.next_token_ids >= 0).sum(-1) - 1
+        # Keep one host transfer. A stop inside the accepted prefix includes the stop token;
+        # a stop on a replacement still provides a real rejection label.
+        accepted, stop_pos, remaining = torch.stack((accepted, output.stop_pos, remaining)).cpu().numpy()
+        observed = np.minimum(verified, np.maximum(remaining, 0))
+        observed = np.where(stop_pos >= 0, np.minimum(observed, stop_pos + 1), observed)
+        self.observe(features, observed, accepted)
+
     def observe(self, features, verified, accepted):
         """Only the accepted prefix and its first rejection have observable
         labels."""

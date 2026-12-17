@@ -145,12 +145,21 @@ def test_dp_calibration_preserves_only_real_log_odds():
     assert DistributedVerification.prepare(view, extra, 3, policy, config).fit_features is None
 
 
-def test_dp_worker_calibrates_from_verified_output(monkeypatch):
+@pytest.mark.parametrize('tokens,remaining,eos,observed,positive', [
+    ([[0, 1, -1, -1], [3, -1, -1, -1]], [8, 8], None, [2, 1, 0], [1, 0, 0]),
+    # Three drafts accepted, but the first token is EOS. The other row hits its length limit.
+    ([[0, 1, 2, 3], [3, 4, 5, 6]], [8, 2], 0, [2, 1, 0], [2, 1, 0]),
+    # The first rejection is observable when the replacement itself is EOS.
+    ([[0, 1, -1, -1], [3, 4, 5, 6]], [8, 0], 1, [1, 1, 0], [1, 0, 0]),
+    ([[0, 1, 2, 3], [3, 4, 5, 6]], [-1, 1], None, [1, 0, 0], [1, 0, 0]),
+])
+def test_dp_worker_calibrates_from_verified_output(monkeypatch, tokens, remaining, eos, observed, positive):
     import asyncio
     from unittest.mock import AsyncMock, Mock
 
     from lmdeploy.pytorch.engine.model_agent import agent as worker
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecStoppingCriteria
 
     ctx = SimpleNamespace(dist_config=SimpleNamespace(dp=2, attn_tp=1))
     monkeypatch.setattr(worker, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
@@ -164,7 +173,8 @@ def test_dp_worker_calibrates_from_verified_output(monkeypatch):
     view, extra = make_inputs(2)
     view.ssm_state_meta = None
     extra.draft_features = torch.full((2, 3), 4.)
-    agent._get_inputs_from_delta = Mock(return_value=(view, extra, Mock(), Mock()))
+    stop = ARSpecStoppingCriteria(torch.tensor(remaining))
+    agent._get_inputs_from_delta = Mock(return_value=(view, extra, stop, Mock()))
 
     async def gather(inputs, step):
         meta = SimpleNamespace(is_dummy=torch.tensor([0, 1]), is_decoding=torch.tensor([1, 1]),
@@ -175,14 +185,19 @@ def test_dp_worker_calibrates_from_verified_output(monkeypatch):
 
     agent._prepare_dp_v1 = gather
     agent._async_model_forward = AsyncMock(return_value={})
-    tokens = torch.tensor([[0, 1, -1, -1], [3, -1, -1, -1]])
-    outputs = BatchedOutputs(tokens, None)
-    agent._generation_outputs = AsyncMock(return_value=(view, extra, Mock(), None, tokens[:, 0], outputs, None))
+    tokens = torch.tensor(tokens)
+    words = torch.full((2, 1), eos) if eos is not None else None
+    result = SimpleNamespace(output_token_ids=tokens, num_rejected_tokens=(tokens < 0).sum(-1))
+    stopped, stop_pos, after = stop.step(tokens[:, 0], words, extra_inputs=result)
+    outputs = BatchedOutputs(tokens, stopped, stop_pos=stop_pos)
+    agent._generation_outputs = AsyncMock(return_value=(view, extra, after, None, tokens[:, 0], outputs, None))
     agent._push_output = Mock()
     asyncio.run(agent._async_step(None, delta=Mock()))
     assert outputs.verified_lengths.tolist() == [3, 3]
     assert agent.adaptive.steps == 1
-    np.testing.assert_equal(agent.adaptive.info[:, -1], [2, 1, 0])
+    np.testing.assert_equal(agent.adaptive.info[:, -1], observed)
+    prediction = agent.adaptive.probabilities(np.full((1, 3), 4.))[0]
+    np.testing.assert_allclose(agent.adaptive.info[:, 4] + prediction * observed, positive, atol=1e-6)
 
 
 @pytest.mark.parametrize('graphs', [False, True])

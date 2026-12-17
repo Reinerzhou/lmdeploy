@@ -137,7 +137,8 @@ def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, case, meas
         extra.mixed_draft_lengths = True
         extra.common_draft_length = 5
     extra.draft_features.fill_(score)
-    agent._get_inputs_from_delta = Mock(return_value=(view, extra, Mock(), Mock()))
+    stop = SimpleNamespace(num_appendable_ids=torch.tensor([32]))
+    agent._get_inputs_from_delta = Mock(return_value=(view, extra, stop, Mock()))
 
     async def gather(inputs, step):
         other, drafts = _decode(2)
@@ -157,7 +158,7 @@ def test_dp_step_only_times_executed_mode(monkeypatch, local, leader, case, meas
     agent._async_model_forward = AsyncMock(return_value={})
     width = {'low_score': 0, 'short_peer': 5}.get(case, leader[0] if leader[1] else 7)
     tokens = torch.zeros(1, 1 + width, dtype=torch.long)
-    outputs = worker.BatchedOutputs(tokens, None)
+    outputs = worker.BatchedOutputs(tokens, torch.tensor([False]), stop_pos=torch.tensor([-1]))
     agent._generation_outputs = AsyncMock(return_value=(view, extra, Mock(), None, tokens[:, 0], outputs, None))
     agent._push_output = Mock()
     asyncio.run(agent._async_step(None, delta=Mock(), speculative_k=local[0], speculative_full_window=local[1]))
