@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +67,7 @@ class CudaGraphMeta:
     step_meta_buffers: 'CudaStepMetaGraphBuffers | None' = None
     ssm_state_id_buffers: SSMStateMetadata | None = None
     packed_state_batches: int | None = None
+    packed_block_offsets: Tensor | None = field(default=None, repr=False)
 
 
 class CudaGraphMixin:
@@ -140,7 +141,10 @@ class CudaGraphMixin:
         input_buffers['position_ids'] = torch.zeros((1, max_tokens), dtype=torch.int64, device=device)
 
         # flash_mla requires block_offsets and kv_lens int32
-        input_buffers['block_offsets'] = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
+        block_offsets = graph_meta.packed_block_offsets
+        if block_offsets is None:
+            block_offsets = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
+        input_buffers['block_offsets'] = block_offsets
         input_buffers['qkv_lens'] = torch.zeros(3, max_batches, dtype=torch.int32, device=device)
 
         input_buffers['q_start_loc'] = input_buffers['qkv_lens'][0]

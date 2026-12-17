@@ -117,6 +117,72 @@ def test_capture_state_capacity_and_refill(buckets):
         packed_graph_shape(buckets, 1, 9, 8)
 
 
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_packed_graph_block_table_reuse_and_refill(monkeypatch, device):
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner import full_graph, runner
+    from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
+    from lmdeploy.pytorch.models.utils import cudagraph
+    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
+    from lmdeploy.pytorch.strategies.base.model_inputs import MakeDummyMeta
+
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    if device == 'cpu':
+        monkeypatch.setattr(torch.cuda, 'graph_pool_handle', lambda: None)
+        monkeypatch.setattr('lmdeploy.pytorch.kernels.cuda.compact_state.stage_compact_state_ids', lambda *a: None)
+    monkeypatch.setattr(full_graph, 'fake_capture', device == 'cpu')
+
+    class Model(cudagraph.CudaGraphMixin):
+        def get_cudagraph_extra_key(self, kpool_all_fit=False, **kwargs):
+            return (kpool_all_fit,)
+
+        def __call__(self, attn_metadata, **kwargs):
+            return attn_metadata.block_offsets[:, 0].clone()[None]
+
+    ctx = SimpleNamespace(dp_meta=None, is_decoding=True, global_is_decoding=lambda: True,
+                          enable_microbatch=False, local_adapter_ids=None)
+    factory = SimpleNamespace(build_cudagraph_strategy=lambda: ARSpecCudagraphStrategy(3, 'dflash'))
+    model = Model()
+    model.ctx_mgr = SimpleNamespace(build_ctx=SimpleNamespace(strategy_factory=factory),
+                                    current_context=lambda: ctx, backend_step_meta_plan=None)
+    for module in (runner, cudagraph):
+        monkeypatch.setattr(module, 'get_step_ctx_manager', lambda: model.ctx_mgr)
+    config = ModelConfig(4, 1, 1, 1, 0, [1], 4, states_shapes=[((1,), torch.float32)])
+    config.block_size = 64
+    graphs = runner.CUDAGraphRunner(model, config, CacheConfig(4, 64, 0, 8),
+                                    BackendConfig(eager_mode=False), torch.device(device))
+
+    def run(lengths, all_fit, value):
+        dummy = MakeDummyMeta(use_ssm=True, compact_bank_width=5)
+        inputs = make_dummy_inputs(len(lengths), 4, True, device=device, meta=dummy)
+        ctx.ssm_state_meta = inputs.ssm_state_meta
+        ctx.packed_q_lengths = torch.tensor(lengths, device=device)
+        n = sum(lengths)
+        ids = torch.zeros((1, n), dtype=torch.long, device=device)
+        attn = SimpleNamespace(q_start_loc=torch.arange(n, device=device), q_seqlens=ids[0] + 1,
+                               kv_seqlens=ids[0] + 1, block_offsets=ids.T.int() + value)
+        result = graphs(input_ids=ids, position_ids=ids, attn_metadata=attn, past_key_values=[],
+                        inputs_embeds=None, state_ids=inputs.state_offsets, kpool_all_fit=all_fit)
+        assert result['hidden_states'].tolist() == [[value] * n]
+        assert ctx.block_offsets[n:].eq(0).all() and ctx.block_offsets[:, 1:].eq(0).all()
+        return ctx.block_offsets
+
+    with torch.cuda.stream(torch.cuda.Stream()) if device == 'cuda' else nullcontext():
+        small = run([1], False, 1)
+        large = run([4, 4, 4, 4], True, 2)
+        padded = run([2, 1, 2], False, 3)
+        other = run([2, 1, 2], True, 4)
+        assert run([2, 1, 2], False, 5).data_ptr() == padded.data_ptr()
+        assert [b.shape for b in (small, large, padded)] == [(1, 8), (16, 8), (8, 8)]
+        assert len(graphs._full_graph_runners) == 4
+        assert small.data_ptr() == large.data_ptr() == padded.data_ptr() == other.data_ptr()
+        assert large.untyped_storage().nbytes() == 16 * 8 * 4
+        graphs.reset()
+        assert run([1], False, 6).data_ptr() != small.data_ptr()
+
+
 def test_same_attention_capacity_different_state_sizes():
     buckets = (1, 2, 4, 8, 16)
     assert packed_graph_shape(buckets, 1, 8, 8) == (1, 8)

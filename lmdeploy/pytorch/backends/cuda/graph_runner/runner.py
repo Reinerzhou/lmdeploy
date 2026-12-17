@@ -137,6 +137,7 @@ class CUDAGraphRunner(GraphRunner):
 
         self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
         self._full_graph_runners: dict[Any, CUDASingleGraphRunner] = {}
+        self._packed_block_offsets: torch.Tensor | None = None
 
         self._piecewise_graph_manager = _make_piecewise_graph_manager(model, model_config, cache_config,
                                                                       backend_config)
@@ -278,8 +279,16 @@ class CUDAGraphRunner(GraphRunner):
             model_config=self.model_config,
             device=self.device,
         )
-        if getattr(self.ctx_mgr.current_context(), 'packed_q_lengths', None) is not None:
+        context = self.ctx_mgr.current_context()
+        if getattr(context, 'packed_q_lengths', None) is not None:
             runner.meta.packed_state_batches = graph_key[-1]
+            # Packed graphs share the forward stream. Each replay refills its entire
+            # block table, including padding, before any captured kernel reads it.
+            if self._packed_block_offsets is None:
+                rows = self.cache_config.max_batches * context.ssm_state_meta.output_state_ids.size(1)
+                self._packed_block_offsets = torch.zeros((rows, self.num_blocks), dtype=torch.int32,
+                                                         device=self.device)
+            runner.meta.packed_block_offsets = self._packed_block_offsets.narrow(0, 0, runner.meta.max_batchs)
         output = runner.capture(**kwargs)
         self._full_graph_runners[graph_key] = runner
         logger.info('CUDA graph capture end: model=%s rank=%d key=%s elapsed_ms=%.3f',
@@ -334,6 +343,7 @@ class CUDAGraphRunner(GraphRunner):
         """Remove all graphs to prevent hanging on exit."""
         super().reset()
         self._full_graph_runners.clear()
+        self._packed_block_offsets = None
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
         _destroy_deepep_buffer()
