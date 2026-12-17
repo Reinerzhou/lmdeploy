@@ -267,6 +267,13 @@ def supports_distributed_dflash2_auto_k(dist_config: DistConfig) -> bool:
     return (dist_config.dp, dist_config.ep, dist_config.attn_tp) == (4, 8, 2)
 
 
+def supports_distributed_dflash2_av(dist_config: DistConfig) -> bool:
+    """Require whole attention replicas in one EP group for packed
+    verification."""
+    return (dist_config.dp > 1 and dist_config.dp * dist_config.attn_tp == dist_config.world_size == dist_config.ep
+            and dist_config.mlp_tp == dist_config.attn_tp and dist_config.moe_tp == 1)
+
+
 def validate_packed_dflash2_target(model_config, specdecode_config):
     """Reject unsupported targets before packed-AV graph warmup."""
     if (specdecode_config is None or specdecode_config.method != 'dflash'
@@ -292,7 +299,7 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
     topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
-    if topology not in ((2, 4, 2), (4, 4, 1)) and not supports_distributed_dflash2_auto_k(dist_config):
+    if topology not in ((2, 4, 2), (4, 4, 1), (4, 8, 2)):
         raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1 or DP4/EP8/TP2.')
     if dist_config.mlp_tp != dist_config.attn_tp:
         raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')

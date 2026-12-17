@@ -45,11 +45,13 @@ def build_specdecode_config(target_model,
         if dynamic:
             # DFlash2 can keep the proposal width fixed while varying the
             # target's per-request query lengths.
-            from .dflash_utils import supports_distributed_dflash2_auto_k
+            from .dflash_utils import supports_distributed_dflash2_auto_k, supports_distributed_dflash2_av
             distributed = dist_config.dp != 1 or dist_config.ep != 1
+            supports_dflash = (supports_distributed_dflash2_auto_k if speculative_config.auto_k else
+                               supports_distributed_dflash2_av)
             distributed_dflash = (speculative_config.method == 'dflash'
                                   and speculative_config.enable_adaptive_verification
-                                  and supports_distributed_dflash2_auto_k(dist_config))
+                                  and supports_dflash(dist_config))
             if profile is not None and distributed and not distributed_dflash:
                 raise ValueError('auto_k_profile requires DP=EP=1 or DFlash2 with DP4/EP8/TP2.')
             distributed_dspark = (speculative_config.method == 'dspark' and dist_config.dp == dist_config.ep
@@ -61,10 +63,10 @@ def build_specdecode_config(target_model,
                     or engine_config.enable_return_routed_experts
                     or engine_config.enable_replayssm or cache_config.kv_transfer_config is not None
                     or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('Batch verification requires CUDA MTP, DFlash2 or DSpark with DP=EP=DCP=1 '
-                                 '(or TP1 DP=EP DSpark with Auto K or DP4/EP8/TP2 DFlash2 with adaptive verification) '
-                                 'and without '
-                                 'ReplaySSM, microbatch, routed-expert output, or KV transfer.')
+                raise ValueError('Batch verification requires CUDA and DCP=1, with DP=EP=1, TP1 DP=EP DSpark with '
+                                 'Auto K, standalone DFlash2 AV with replica-local dense MLP TP and one full EP group, '
+                                 'or DFlash2 AV with Auto K on DP4/EP8/TP2. ReplaySSM, microbatch, routed-expert '
+                                 'output, or KV transfer are unsupported.')
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')

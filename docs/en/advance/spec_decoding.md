@@ -309,8 +309,9 @@ lmdeploy serve api_server "$TARGET" \
 ```
 
 Auto K defaults to off. No calibration file is needed. Omit
-`--enable-adaptive-verification` to verify the full draft. The DP4, TP2, EP8
-configuration below is also supported. The online estimator uses the maximum
+`--enable-adaptive-verification` to verify the full draft. Standalone AV also
+supports DP2/EP4/TP2, DP4/EP4/TP1 and DP4/EP8/TP2 with replica-local dense MLP TP.
+The online estimator uses the maximum
 probability of each conditional shortlist. Warmup measures draft and target
 costs. Each replica budgets from prior predictions and distributes slots using
 the latest predictions. A row can verify zero to seven candidates plus its

@@ -45,10 +45,11 @@ class DFlash(BaseSpecProposer):
         """Only trim logits when all ranks of the shared head own the same
         rows."""
         from ...nn.embedding import ParallelLMHead
-        from ..dflash_utils import supports_distributed_dflash2_auto_k
+
         cfg = getattr(self.specdecode_config, 'dist_config', None)
         head = self.target_model.lm_head
-        return (cfg is not None and supports_distributed_dflash2_auto_k(cfg)
+        # Keep the projection optimization on its qualified two-rank head layout.
+        return (cfg is not None and (cfg.dp, cfg.ep, cfg.attn_tp) == (4, 8, 2)
                 and not hasattr(self.model, 'get_logits')
                 and isinstance(head, ParallelLMHead) and head.tp == cfg.attn_tp
                 and head.tp_group is get_dist_group('attn').gpu_group)

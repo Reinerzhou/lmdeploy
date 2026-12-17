@@ -309,3 +309,66 @@ def test_dflash2_dp_mixed_collectives_and_real_owner_q(tmp_path, tp, width):
 
 def test_dflash2_dp4_tp2_ep8_dynamic_collectives(tmp_path):
     mp.spawn(_dp_worker, args=((tmp_path / 'ep8-gloo-store').as_uri(), 2, 8, 8), nprocs=8, join=True)
+
+
+def _standalone_av_dp_worker(rank, rendezvous):
+    """Run packed admission over four DP ranks, including an idle replica."""
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, PackedVerification, capture_sizes
+    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+    from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+    torch.set_num_threads(1)
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=45))
+    cfg = DistConfig(dp=4, ep=4, tp=1)
+    ctx = DistContext(rank=rank, dist_config=cfg, cpu_group=dist.group.WORLD)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.dist_config, agent.dist_ctx = cfg, ctx
+    agent.rank, agent.need_output = rank, True
+    agent.enable_microbatch = False
+    agent._dp_schedule_round = 0
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: True, get_proposal_method=lambda: ProposalMethod.DIFFUSION)
+    runner = SimpleNamespace(padding_batch_size=None)
+    agent.patched_model = SimpleNamespace(get_meta=lambda: runner, update_inputs=lambda inputs: inputs)
+    policy = PackedVerification(8)
+    policy.batches = (1, 2)
+    policy.graphs = capture_sizes(policy.batches, policy.width)
+    policy.all_fit_limit = 0
+    policy.draft = torch.ones(3).numpy()
+    policy.target = {(False, n): torch.ones(8 * n + 1).numpy() for n in policy.batches}
+
+    try:
+        with get_dist_manager().context(ctx), torch.inference_mode():
+            batches = (2, 1, 1, 1)
+            caps = (2, 1, 3, 2)
+            for idle_rank in (3, 1):
+                batch = batches[rank]
+                inputs = make_dummy_inputs(batch, 8, True)
+                inputs.is_dummy = rank == idle_rank
+                available = torch.full((batch,), caps[rank])
+                extra = SimpleNamespace(draft_confidence=None, draft_features=None)
+                if not inputs.is_dummy:
+                    extra.draft_features = torch.ones(batch, 7)
+                    extra.draft_confidence = DraftConfidence.publish(extra.draft_features, available + 1, policy.step)
+                plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=available + 1))
+                prepared, _ = asyncio.run(agent._prepare_dp_v1(inputs, plan))
+                expected = [1 if r == idle_rank else n * (cap + 1)
+                            for r, (n, cap) in enumerate(zip(batches, caps))]
+                assert prepared.dp_meta.dp_is_decoding and runner.padding_batch_size == 6
+                assert not plan.full_block
+                assert prepared.dp_meta.dp_batches == list(batches)
+                assert prepared.dp_meta.block_plan.query_ready == tuple(r != idle_rank for r in range(4))
+                assert prepared.dp_meta.dp_draft_num_tokens == [8 * n for n in batches]
+                assert prepared.input_ids.numel() == expected[rank]
+                assert prepared.dp_meta.dp_token_counts == tuple(expected)
+                assert plan.layout.verified.tolist() == [0 if inputs.is_dummy else caps[rank]] * batch
+                assert plan.restore(prepared).input_ids.shape == (1, 8 * batch)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dflash2_dp4_ep4_standalone_av_with_idle_replica(tmp_path):
+    mp.spawn(_standalone_av_dp_worker, args=((tmp_path / 'packed-av-gloo-store').as_uri(),), nprocs=4, join=True)
