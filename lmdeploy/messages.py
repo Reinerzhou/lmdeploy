@@ -539,6 +539,9 @@ class PytorchEngineConfig:
             1024 and must be a positive multiple of block_size. Only applies
             to models with linear-attention state caches; full-attention-only
             models ignore it. Intermediate aligned positions may be skipped.
+        prefix_match_unit: Token grid for local DFlash2 prefix-cache hits.
+            A hit still requires a saved state checkpoint. None keeps the
+            default lookup policy.
         prefill_save_last_only: Save local prefix checkpoints and Mooncake
             caches only at the last safe aligned boundary before the end of
             each prefill. Leaves at least one input token for prefix reuse.
@@ -663,6 +666,7 @@ class PytorchEngineConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
     moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
+    prefix_match_unit: int | None = None
 
     def __post_init__(self):
         """Check input validation."""
@@ -692,6 +696,8 @@ class PytorchEngineConfig:
         assert self.prefix_cache_state_budget >= 0, 'invalid prefix_cache_state_budget'
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
+        if self.prefix_match_unit is not None and (self.prefix_match_unit <= 0 or not self.enable_prefix_caching):
+            raise ValueError('prefix_match_unit must be positive and requires prefix caching.')
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'
         assert self.replayssm_buffer_len in (8, 16, 32), \
             'replayssm_buffer_len must be one of 8, 16, or 32'

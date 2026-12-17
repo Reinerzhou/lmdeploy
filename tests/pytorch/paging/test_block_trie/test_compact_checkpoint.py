@@ -14,7 +14,7 @@ from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 from tests.pytorch.compact_state_reference import checkpoint_ready
 
 
-def _environment(width=4, checkpoint_budget=8, request_slots=5):
+def _environment(width=4, checkpoint_budget=8, request_slots=5, prefix_match_unit=None):
     # Use the scheduler for sequence/KV fixtures; the separate trie below
     # explicitly owns compact checkpoint references.
     scheduler = Scheduler(SchedulerConfig(max_batches=4, max_session_len=4096),
@@ -23,7 +23,7 @@ def _environment(width=4, checkpoint_budget=8, request_slots=5):
                           seq_meta=SequenceMeta(64, strategy=ARSequenceStrategy()))
     owner = SSMStateManager(SSMStateCapacity(request_slots, width, checkpoint_budget))
     trie = BlockTrie(allocator=scheduler.block_manager.allocator, block_size=64, enabled=True,
-                     checkpoint_state_manager=owner)
+                     checkpoint_state_manager=owner, prefix_match_unit=prefix_match_unit)
     assert isinstance(trie.state_checkpoints, SSMStateCheckpointLifecycle)
     return scheduler, owner, trie
 
@@ -42,6 +42,44 @@ def _submit(owner, seq):
     reference = seq.prefix_cache.pending_save.node.state_checkpoint.state_reference
     access = owner.submit_prefill((owner.bank_for(seq),), checkpoints=(reference,))
     return reference, access
+
+
+def test_128_token_prefix_hit_requires_the_exact_published_state():
+    from lmdeploy.pytorch.long_context import plan_long_context_chunk
+
+    scheduler, owner, trie = _environment(prefix_match_unit=128)
+    scheduler.seq_meta.prefill_save_alignment = 128
+    scheduler.seq_meta.enable_prefix_caching = True
+    scheduler.seq_meta.compact_prefill_checkpoint_stride = 64
+    tokens = list(range(201))
+    producer = _sequence(scheduler, owner, trie, tokens)
+    lifecycle = trie.state_checkpoints
+
+    plan = plan_long_context_chunk(producer, len(tokens))
+    assert plan.checkpoint_step == 128 and plan.chunk_end == len(tokens)
+    assert lifecycle.reserve_save(producer, step=plan.checkpoint_step) >= 0
+    checkpoint, write = _submit(owner, producer)
+    assert checkpoint.boundary == 128
+    owner.acknowledge(write.access_id)
+    assert lifecycle.publish_save(producer)
+
+    # Saving and matching use independent grids. A published state at 192
+    # cannot be restored at 128 or used to advance a 128-grid match.
+    scheduler.seq_meta.prefill_save_alignment = 64
+    assert lifecycle.reserve_save(producer, step=192) >= 0
+    _, write = _submit(owner, producer)
+    owner.acknowledge(write.access_id)
+    assert lifecycle.publish_save(producer)
+    reader = _sequence(scheduler, owner, trie, tokens[:147] + [777], match=True)
+    assert reader.num_history_ids == 128
+    assert reader.num_token_ids == 20
+    assert lifecycle.bind_restore(reader) == checkpoint.unit_id
+    same = _sequence(scheduler, owner, trie, tokens, match=True)
+    assert same.num_history_ids == 128
+    assert lifecycle.bind_restore(same) == checkpoint.unit_id
+    changed = _sequence(scheduler, owner, trie, [999] + tokens[1:], match=True)
+    assert changed.num_history_ids == 0
+    assert not changed.prefix_cache.restore.is_selected
 
 
 @pytest.mark.parametrize('width', [1, 4, 6])

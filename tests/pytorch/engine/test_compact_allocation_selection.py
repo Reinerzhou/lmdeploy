@@ -212,6 +212,31 @@ def test_flash_dflash2_prefill_prefix_uses_only_target_trie(width):
     assert not spec.cache_config.enable_prefix_caching
 
 
+@pytest.mark.parametrize('match_unit,save_alignment,allowed', [
+    (None, 1024, True), (None, 128, False), (128, 128, True), (128, 1024, True),
+    (96, 128, False), (128, 96, False),
+])
+def test_flash_dflash2_local_checkpoint_and_match_grids(match_unit, save_alignment, allowed):
+    model, cache, spec = _configs(8, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    cache.enable_prefix_caching = True
+    cache.prefix_match_unit = match_unit
+    cache.prefill_save_alignment = save_alignment
+    cache.prefix_cache_state_budget = 2
+    cache.block_size = spec.cache_config.block_size = 64
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 8)
+
+    if not allowed:
+        with pytest.raises(ValueError, match='DFlash2'):
+            _executor(model, cache, spec)
+    else:
+        executor = _executor(model, cache, spec)
+        assert executor.cache_config.prefix_match_unit == match_unit
+        assert executor.cache_config.prefill_save_alignment == save_alignment
+        assert not spec.cache_config.enable_prefix_caching
+
+
 @pytest.mark.parametrize('case', ['v1', 'target', 'decode_first', 'decode_interval',
                                   'alignment', 'budget', 'independent_trie'])
 def test_flash_dflash2_prefill_prefix_keeps_unqualified_modes_closed(case):

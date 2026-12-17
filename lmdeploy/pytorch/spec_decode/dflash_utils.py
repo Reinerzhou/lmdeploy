@@ -226,6 +226,10 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     """
     spec = specdecode_config
     paired_store = uses_paired_dflash2_store(model_config, cache_config, spec)
+    match_unit = cache_config.prefix_match_unit
+    if match_unit is not None and (spec is None or spec.method != 'dflash'
+                                   or not cache_config.enable_prefix_caching or paired_store):
+        raise ValueError('prefix_match_unit requires local DFlash2 prefix caching without Mooncake Store.')
     if spec is None or spec.method != 'dflash' or not (cache_config.enable_prefix_caching or paired_store):
         return False
     if (not is_glm5_dflash2_pair(model_config, spec.model_config)
@@ -236,7 +240,14 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     validate_block_draft_dist_config(dist_config, 'dflash')
     if (cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval):
         raise ValueError('DFlash2 currently supports prefill prefix checkpoints only; disable decode checkpoint flags.')
-    if cache_config.prefill_save_alignment % 1024:
+    if match_unit is not None:
+        # Compact prefill exports internal recurrent state at 64-token
+        # chunk boundaries. Match only full shared target/draft KV pages.
+        if match_unit <= 0 or match_unit % 64:
+            raise ValueError('DFlash2 prefix_match_unit must be a positive multiple of 64.')
+        if cache_config.prefill_save_alignment % 64:
+            raise ValueError('DFlash2 local prefill_save_alignment must be a multiple of 64.')
+    elif cache_config.prefill_save_alignment % 1024:
         raise ValueError('GLM-5.3-Flash DFlash2 requires prefill_save_alignment to be a multiple of 1024.')
     if cache_config.enable_prefix_caching and cache_config.compact_state_capacity.checkpoint_budget <= 0:
         raise ValueError('DFlash2 prefix caching requires a positive prefix_cache_state_budget.')

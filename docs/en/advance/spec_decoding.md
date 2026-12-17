@@ -427,12 +427,16 @@ lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
 
 Local prefix caching and `MooncakeStoreConnector` can be enabled independently
 or together. Local reuse requires a positive `prefix_cache_state_budget`.
-Only prefill checkpoints are supported: use a `prefill_save_alignment` that is
-a multiple of 1024, keep `prefix_cache_decode_state_interval=0`, and leave
+Keep `prefix_cache_decode_state_interval=0` and leave
 `prefix_cache_decode_save_first=False`. For Store, set an explicit
 `kv_connector_extra_config.cache_prefix` identifying both model revisions and
 the weight generation; producers and consumers must use matching identities.
 Store requires one KV-head replica (`kv_head_replica_num=1`).
+The default path and Store require a `prefill_save_alignment` that is a multiple of 1024.
+For local caching without Store, `--prefix-match-unit 128 --prefill-save-alignment 128`
+allows supported steps on the 128-token grid. The match unit limits lookup
+positions. A hit also requires an exact published state checkpoint and the
+corresponding target and draft KV. The engine saves selected prefill checkpoints.
 Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
 Upgrading from publication-v1 starts with a cold remote cache; old objects are
 not deleted or repaired, and producers and consumers should run the same protocol version.

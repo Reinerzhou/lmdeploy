@@ -148,11 +148,18 @@ class BlockTrie:
                  allocator: LogicalAllocator,
                  block_size: int,
                  enabled: bool,
-                 checkpoint_state_manager: StateManager | SSMStateManager | None = None):
+                 checkpoint_state_manager: StateManager | SSMStateManager | None = None,
+                 prefix_match_unit: int | None = None):
         self.allocator = allocator
         self.block_size = block_size
         self.enabled = enabled
         self._use_checkpoints = checkpoint_state_manager is not None
+        if prefix_match_unit is not None:
+            if not self.enabled or not self._use_checkpoints:
+                raise ValueError('prefix_match_unit requires an enabled local state checkpoint cache.')
+            if prefix_match_unit <= 0 or prefix_match_unit % block_size:
+                raise ValueError('prefix_match_unit must be a positive multiple of the logical KV block size.')
+        self._prefix_match_unit = prefix_match_unit
 
         # caches with different adapter should not be shared.
         self._roots: dict[str, Node] = dict()
@@ -455,6 +462,9 @@ class BlockTrie:
         overlap_end_step = -1
         max_step = seq.get_prefix_cache_max_candidate_step()
         candidate_steps = self._checkpoint_index.candidate_steps(seq.adapter_name, initial_step, max_step)
+        if self._prefix_match_unit is not None:
+            unit = self._prefix_match_unit
+            candidate_steps = (step for step in candidate_steps if step % unit == 0)
         for step in candidate_steps:
             if not seq.is_prefix_cache_boundary_safe(step):
                 continue

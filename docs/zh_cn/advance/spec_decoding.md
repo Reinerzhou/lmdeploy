@@ -484,12 +484,15 @@ lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
 ```
 
 本地 prefix caching 与 `MooncakeStoreConnector` 可以独立或同时启用。
-本地复用需要正数的 `prefix_cache_state_budget`。当前只支持 prefill checkpoint：
-`prefill_save_alignment` 必须是 1024 的整数倍，保持
+本地复用需要正数的 `prefix_cache_state_budget`。当前只支持 prefill checkpoint，保持
 `prefix_cache_decode_state_interval=0`、`prefix_cache_decode_save_first=False`。
 使用 Store 时，显式设置 `kv_connector_extra_config.cache_prefix`，标识 target/draft
 revision 与权重代次，producer 和 consumer 的身份配置必须一致。
 Store 要求 `kv_head_replica_num=1`。
+默认路径和 Store 要求 `prefill_save_alignment` 为 1024 的整数倍。
+只用本地缓存时，可以传 `--prefix-match-unit 128 --prefill-save-alignment 128`。
+匹配只查询 128-token 网格上的位置，实际命中还需要对应位置已发布的状态
+检查点以及匹配的 target 和 draft KV。引擎只保存选中的 prefill 检查点。
 Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
 producer 和 consumer 应使用相同协议版本。

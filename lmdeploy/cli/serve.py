@@ -158,6 +158,7 @@ class SubCliServe:
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
         ArgumentHelper.prefix_cache_decode_save_first(pt_group)
         ArgumentHelper.prefill_save_alignment(pt_group)
+        ArgumentHelper.prefix_match_unit(pt_group)
         ArgumentHelper.prefill_save_last_only(pt_group)
         ArgumentHelper.mooncake_state_save_slots(pt_group)
         ArgumentHelper.enable_replayssm(pt_group)
@@ -283,6 +284,7 @@ class SubCliServe:
                 prefix_cache_decode_state_interval=args.prefix_cache_decode_state_interval,
                 prefix_cache_decode_save_first=args.prefix_cache_decode_save_first,
                 prefill_save_alignment=args.prefill_save_alignment,
+                prefix_match_unit=args.prefix_match_unit,
                 prefill_save_last_only=args.prefill_save_last_only,
                 mooncake_state_save_slots=args.mooncake_state_save_slots,
                 enable_replayssm=args.enable_replayssm,

@@ -96,6 +96,32 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     assert manager.get_num_free() == 0
 
 
+def test_cli_forwards_local_dflash2_prefix_match_unit(monkeypatch):
+    import sys
+    from argparse import ArgumentParser
+    from unittest.mock import Mock
+
+    from lmdeploy.cli.serve import SubCliServe
+
+    parser = ArgumentParser()
+    monkeypatch.setattr(SubCliServe, 'subparsers', parser.add_subparsers())
+    SubCliServe.add_parser_api_server()
+    args = parser.parse_args([
+        'api_server', '/models/target', '--backend', 'pytorch', '--tp', '2', '--dp', '4', '--ep', '8',
+        '--max-batch-size', '16', '--max-prefill-token-num', '8192', '--enable-prefix-caching',
+        '--prefix-cache-state-budget', '16', '--prefill-save-alignment', '128', '--prefix-match-unit', '128',
+        '--speculative-algorithm', 'dflash', '--speculative-draft-model', '/models/draft',
+        '--speculative-num-draft-tokens', '7',
+    ])
+    launch = Mock()
+    monkeypatch.setitem(sys.modules, 'lmdeploy.serve.openai.launch_server', SimpleNamespace(launch_server=launch))
+    SubCliServe.api_server(args)
+    cache = ConfigBuilder.build_cache_config(launch.call_args.kwargs['backend_config'])
+    assert cache.enable_prefix_caching and cache.prefix_cache_state_budget == 16
+    assert (cache.max_batches, cache.max_prefill_token_num) == (16, 8192)
+    assert (cache.prefix_match_unit, cache.prefill_save_alignment) == (128, 128)
+
+
 def test_mooncake_rejects_unsupported_hybrid_configuration():
     transfer = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer')
     config = ConfigBuilder.build_cache_config(PytorchEngineConfig(

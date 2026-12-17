@@ -671,6 +671,16 @@ class ArgumentHelper:
                                    'Only used by the PyTorch engine.')
 
     @staticmethod
+    def prefix_match_unit(parser):
+        """Set the local DFlash2 prefix-hit grid."""
+        return parser.add_argument('--prefix-match-unit',
+                                   type=int,
+                                   default=None,
+                                   help='Token alignment for local PyTorch DFlash2 prefix-cache hits. '
+                                   'A hit requires a saved state checkpoint. '
+                                   '--prefill-save-alignment controls checkpoint placement separately.')
+
+    @staticmethod
     def prefill_save_last_only(parser):
         """Add the final prefill checkpoint policy."""
         return parser.add_argument('--prefill-save-last-only',
