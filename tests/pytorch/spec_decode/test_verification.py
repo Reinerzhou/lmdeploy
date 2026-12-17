@@ -32,6 +32,35 @@ def test_invalid_policy_rejected(buckets):
         SpeculativeConfig('dspark', num_speculative_tokens=3, verification_batch_sizes=buckets)
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+def test_anchor_only_metrics_include_every_decode_step(explicit):
+    from lmdeploy.metrics.stats import SpeculativeDecodingStats
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+    from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+    from lmdeploy.pytorch.messages import MessageStatus
+
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = SimpleNamespace(num_speculative_tokens=3, enable_metrics=True)
+    loop.seq_strategy = SimpleNamespace(update_running=lambda **kw: None)
+    loop.scheduler = SimpleNamespace(cache_routed_experts=lambda rows: None)
+    msg = SimpleNamespace(session_id=1, status=MessageStatus.RUNNING, num_token_ids=1, generated_ids=[1],
+                          resp=SimpleNamespace(data=None, _input_logprobs=None, first_token_timestamp=1),
+                          resp_cache=False, sampling_param=SimpleNamespace(num_logprobs=0), engine_events=[],
+                          cached_tokens=0, remote_prefill_cached_tokens=None, routed_experts=None,
+                          return_logits=False, return_ce_loss=False, prefill_trace=None)
+    stats = SpeculativeDecodingStats(num_spec_tokens=3)
+    for k, tokens in [(0, [1]), (3, [2, 3, 4, -1])]:
+        batch = BatchedOutputs(torch.tensor([tokens]), stopped=torch.tensor([False]),
+                               verified_lengths=torch.tensor([k]) if explicit else None)
+        out = loop._make_infer_outputs(batch, [msg], model_inputs=None, delta=None)[1]
+        stats.update_from_output(out)
+    assert (stats.num_drafts, stats.num_draft_tokens, stats.num_accepted_tokens) == (2, 3, 2)
+    assert 1 + stats.num_accepted_tokens / stats.num_drafts == 2
+
+    prefill = SimpleNamespace(is_decoding=False, logits_indices=None, is_chunk=False)
+    assert loop._make_infer_outputs(batch, [msg], prefill, delta=None)[1].req_metrics.spec_info is None
+
+
 def test_method_gate():
     with pytest.raises(ValueError, match='dspark'):
         SpeculativeConfig('eagle3', verification_batch_sizes=[[8, 1]])

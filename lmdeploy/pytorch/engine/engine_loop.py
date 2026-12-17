@@ -469,9 +469,9 @@ class EngineLoop:
                 tokens = batched_outputs.next_token_ids[idx]
                 verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
                 verified = int(verified_lengths[idx]) if verified_lengths is not None else tokens.numel() - 1
-                if verified or verified_lengths is not None:
-                    accepted = (tokens > -1).sum().item() - 1 if verified else 0
-                    spec_info = dict(num_draft_tokens=verified, num_accepted_tokens=accepted)
+                # K=0 still advances one decode step, including without explicit AV lengths.
+                accepted = (tokens > -1).sum().item() - 1 if verified else 0
+                spec_info = dict(num_draft_tokens=verified, num_accepted_tokens=accepted)
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
