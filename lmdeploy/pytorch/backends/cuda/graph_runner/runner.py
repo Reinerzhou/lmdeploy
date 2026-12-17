@@ -172,10 +172,12 @@ class CUDAGraphRunner(GraphRunner):
                 return size
         assert False, f'Unsupported batch_size={batch_size}'
 
-    def _packed_tokens(self, context, batch_size):
-        from lmdeploy.pytorch.spec_decode.packed_verification import capture_sizes, padded_tokens
+    def _packed_shape(self, context, tokens):
+        from lmdeploy.pytorch.spec_decode.packed_verification import packed_graph_shape
         width = context.ssm_state_meta.output_state_ids.shape[1]
-        return padded_tokens(capture_sizes(self.get_capture_batch_sizes(), width), batch_size)
+        batches = context.dp_meta.dp_batches if context.dp_meta is not None else None
+        batch = max(batches) if batches else context.packed_q_lengths.numel()
+        return packed_graph_shape(self.get_capture_batch_sizes(), batch, tokens, width)
 
     def get_graph_key(self, input_ids: torch.Tensor, position_ids: torch.Tensor, past_key_values: list,
                       attn_metadata: TritonAttentionMetadata, inputs_embeds: torch.Tensor, **kwargs):
@@ -188,7 +190,7 @@ class CUDAGraphRunner(GraphRunner):
         query_len = input_ids.size(1) // batch_size
         packed = getattr(context, 'packed_q_lengths', None) is not None
         if packed:
-            batch_size = self._packed_tokens(context, meta.padding_batch_size or batch_size)
+            state_batches, batch_size = self._packed_shape(context, meta.padding_batch_size or batch_size)
         elif meta.padding_batch_size is None:
             batch_size = self._get_capture_tokens(batch_size)
         else:
@@ -196,7 +198,7 @@ class CUDAGraphRunner(GraphRunner):
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
         graph_key += self.model.get_cudagraph_extra_key(**kwargs)
         if packed:
-            graph_key += ('packed',)
+            graph_key += ('packed', state_batches)
         return graph_key
 
     def _prepare_inputs(self, **kwargs):
@@ -276,6 +278,8 @@ class CUDAGraphRunner(GraphRunner):
             model_config=self.model_config,
             device=self.device,
         )
+        if getattr(self.ctx_mgr.current_context(), 'packed_q_lengths', None) is not None:
+            runner.meta.packed_state_batches = graph_key[-1]
         output = runner.capture(**kwargs)
         self._full_graph_runners[graph_key] = runner
         logger.info('CUDA graph capture end: model=%s rank=%d key=%s elapsed_ms=%.3f',
@@ -346,7 +350,7 @@ class CUDAGraphRunner(GraphRunner):
             batch_size = inputs.seq_length.size(0)
             query_len = inputs.input_ids.numel() // batch_size
             if getattr(inputs, 'packed_q_lengths', None) is not None:
-                tp_size = self._packed_tokens(inputs, padding_batch_size)
+                _, tp_size = self._packed_shape(inputs, padding_batch_size)
             else:
                 tp_size = self._get_capture_tokens(padding_batch_size) * query_len
             dp_meta.sync_tp_size(tp_size)

@@ -82,13 +82,16 @@ class CandidateProposal:
         """Scatter compact q into a zero-filled (batch, steps, vocab_size)
         tensor.
 
-        If out is supplied, clear and reuse its live slice, returning a view of that workspace; otherwise allocate a
-        float32 tensor.
+        If out is supplied, reuse a contiguous view of its storage. Shorter drafts cannot use a slice across steps,
+        which leaves gaps between rows.
         """
         shape = (*self.candidate_ids.shape[:2], vocab_size)
         if out is None:
             out = torch.zeros(shape, dtype=torch.float32, device=self.candidate_probs.device)
         else:
-            out = out[:shape[0], :shape[1], :shape[2]]
+            if out.shape[1:] == shape[1:]:
+                out = out[:shape[0]]
+            else:
+                out = out.view(-1)[:shape[0] * shape[1] * shape[2]].view(shape)
             out.zero_()
         return out.scatter_(-1, self.candidate_ids, self.candidate_probs)

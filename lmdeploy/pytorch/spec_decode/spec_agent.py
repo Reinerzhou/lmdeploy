@@ -388,14 +388,15 @@ class SpecModelAgent(BaseSpecModelAgent):
         guided_processors = guided_helper.get_processors(
             sampling_inputs.session_ctx, sampling_inputs.response_formats)
         layout = getattr(extra_inputs, 'verification_layout', None)
-        # Process real logits only for the common greedy path. Stateful
-        # grammar processors and random verification retain their dense ABI.
-        packed_greedy = (layout is not None and sampling_inputs.max_top_k == 1 and not guided_processors
-                         and not any(sampling_inputs.logits_processors or ()))
-        if layout is not None and not packed_greedy:
+        # Full admission is already contiguous. Stateful processors still
+        # require one entry per original position for partial admission.
+        if layout is not None and layout.full:
+            layout = None
+        packed = layout is not None and not guided_processors and not any(sampling_inputs.logits_processors or ())
+        if layout is not None and not packed:
             target_logits = target_logits.index_select(0, layout.restore.flatten())
         expanded_sampling_inputs = _expand_sampling_inputs(
-            sampling_inputs, num_expand_sampling, layout if packed_greedy else None)
+            sampling_inputs, num_expand_sampling, layout if packed else None)
 
         if model_inputs.is_decoding and num_expand_sampling > 1:
             if guided_processors:
@@ -413,11 +414,15 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             sampler_kwargs = {}
-            if not packed_greedy:
+            sampler = self.rejection_sampler
+            if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             if layout is not None:
                 sampler_kwargs['layout'] = layout
-                if packed_greedy and raw_logprobs is not None:
+                if packed and sampling_inputs.max_top_k != 1:
+                    sampler = sampler.forward_packed
+                    sampler_kwargs['request_inputs'] = sampling_inputs
+                if packed and raw_logprobs is not None:
                     raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
@@ -431,7 +436,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):
                     raise RuntimeError('DFlash2 verification is missing its matching proposal q.')
             output_token_ids, num_rejected_tokens, next_token_ids = (
-                self.rejection_sampler(
+                sampler(
                     processed_logits,
                     extra_inputs.output_draft_token_ids,
                     expanded_sampling_inputs,

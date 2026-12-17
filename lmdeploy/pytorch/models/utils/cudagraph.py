@@ -66,6 +66,7 @@ class CudaGraphMeta:
     step_meta_plan: 'CudaStepMetaPlan | None' = None
     step_meta_buffers: 'CudaStepMetaGraphBuffers | None' = None
     ssm_state_id_buffers: SSMStateMetadata | None = None
+    packed_state_batches: int | None = None
 
 
 class CudaGraphMixin:
@@ -196,7 +197,9 @@ class CudaGraphMixin:
         if getattr(context, 'packed_q_lengths', None) is not None:
             # Attention has one row per query. Recurrent banks and KPool
             # rings remain request-local even as the admission vector changes.
-            state_batches = min(max_batches, context.cache_config.max_batches)
+            state_batches = graph_meta.packed_state_batches
+            if state_batches is None or not context.packed_q_lengths.numel() <= state_batches <= max_batches:
+                raise ValueError('Packed graph capacity cannot hold the requested recurrent states.')
             decode_query_len = compact.output_state_ids.size(1)
             input_buffers['packed_q_lengths'] = torch.zeros(state_batches, dtype=torch.long, device=device)
         if compact is not None:

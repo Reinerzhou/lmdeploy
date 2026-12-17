@@ -1086,6 +1086,7 @@ class SpecDecodeConfig:
                     target_cache_cfg, method, allow_prefix=is_glm5_dflash2_pair(target_model_config, model_config))
             if 'DFlash2DraftModel' in model_config.hf_config.architectures:
                 draft = model_config.hf_config
+                draft.selector_rng_stride = num_speculative_tokens
                 target = target_model_config.llm_config
                 for field in ('hidden_size', 'vocab_size'):
                     if getattr(draft, field) != getattr(target, field):

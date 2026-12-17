@@ -157,8 +157,10 @@ def test_reindex_and_slice_keep_conditional_q(left, right):
         assert q.selected_ids.shape == (2, k)
         q.validate(selected.output_draft_token_ids, window.input_ids.reshape(2, k + 1), rows * 2, rows)
         scratch = torch.full((3, 7, 16), -1.)
-        torch.testing.assert_close(q.dense(16, scratch).sum(-1), torch.ones(2, k))
-        assert (scratch[:, k:] == -1).all()
+        dense = q.dense(16, scratch)
+        assert dense.is_contiguous()
+        torch.testing.assert_close(dense.sum(-1), torch.ones(2, k))
+        assert (scratch.view(-1)[dense.numel():] == -1).all()
     assert current.proposal.selected_ids.size(1) == max(left, right)
 
 

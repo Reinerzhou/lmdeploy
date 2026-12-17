@@ -69,6 +69,7 @@ class CandidateSelector(nn.Module):
         rank = config.dflash_config['selector_rank']
         self.top_k = config.dflash_config['selector_top_k']
         self.adaptive_verification = getattr(config, 'adaptive_verification', False)
+        self.rng_stride = getattr(config, 'selector_rng_stride', None)
         self.predecessor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
                                                 requires_grad=False)
         self.successor_codebook = nn.Parameter(torch.empty(config.vocab_size, rank, dtype=dtype, device=device),
@@ -103,6 +104,8 @@ class CandidateSelector(nn.Module):
             return result
         projected = self.hidden_projection(hidden)
         predecessor = anchor_ids
+        rng_stride = self.rng_stride or hidden.size(1)
+        assert hidden.size(1) <= rng_stride
         path, probabilities, conditional = [], [], []
         for position in range(hidden.shape[1]):
             edge = torch.einsum('br,bkr->bk',
@@ -118,10 +121,11 @@ class CandidateSelector(nn.Module):
                 sampled_index = (q / torch.empty_like(q).exponential_()).argmax(-1)
             else:
                 from lmdeploy.pytorch.nn.multinomial_sampling import multinomial_sampling
-                # Separate selector's random stream from target/bonus sampling.
+                # Reserve the same per-offset range at every proposal width.
+                # Keep the selector stream separate from target/bonus sampling.
                 sorted_q, order = q.sort(dim=-1, descending=True)
                 sampled_index = multinomial_sampling(sorted_q, seeds ^ 0xDFA52,
-                                                       offsets * hidden.shape[1] + position, order)
+                                                       offsets * rng_stride + position, order)
             index = torch.where(is_greedy, greedy_index, sampled_index)
             point_mass = F.one_hot(greedy_index, self.top_k).float()
             q = torch.where(is_greedy[:, None], point_mass, q)

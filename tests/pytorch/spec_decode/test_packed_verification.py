@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.packed_verification import (
     AcceptanceEstimator,
     DraftConfidence,
@@ -18,9 +19,11 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     capture_sizes,
     choose_budget,
     cost_table,
+    packed_graph_shape,
     padded_tokens,
 )
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
+from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
@@ -86,6 +89,32 @@ def test_cost_table_graph_buckets_and_eager_tail():
         cost_table({}, 8, 8)
 
 
+@pytest.mark.parametrize('buckets', [[1, 2, 4, 8, 16], [3, 5, 7, 11]])
+def test_capture_state_capacity_and_refill(buckets):
+    shapes = set()
+    for batch in range(1, max(buckets)+1):
+        for n in range(batch, batch*8 + 1):
+            capacity, padded = packed_graph_shape(buckets, batch, n, 8)
+            assert capacity == min(b for b in buckets if b >= batch)
+            assert n <= padded <= capacity*8 and padded - n < capacity
+            # DP refill up to the shared graph (or the actual available
+            # drafts) must select the same graph on every rank.
+            assert packed_graph_shape(buckets, batch, min(batch*8, padded), 8) == (capacity, padded)
+            shapes.add((capacity, padded))
+    assert shapes == {(b, b*q) for b in buckets for q in range(1, 9)}
+    with pytest.raises(ValueError):
+        packed_graph_shape(buckets, 1, 9, 8)
+
+
+def test_same_attention_capacity_different_state_sizes():
+    buckets = (1, 2, 4, 8, 16)
+    assert packed_graph_shape(buckets, 1, 8, 8) == (1, 8)
+    assert packed_graph_shape(buckets, 4, 8, 8) == (4, 8)
+    assert packed_graph_shape(buckets, 3, 18, 8) == (4, 20)
+    assert packed_graph_shape(buckets, 4, 28, 8) == (4, 28)
+    assert packed_graph_shape(buckets, 16, 85, 8) == (16, 96)
+
+
 @pytest.mark.parametrize('batch', [1, 3, 8, 32])
 def test_budget_and_current_prefixes(batch):
     rng = np.random.default_rng(2026)
@@ -127,6 +156,39 @@ def test_confidence_history_and_merged_request_order():
     np.testing.assert_allclose(old.draft_confidence.budget_inputs(2)[0][:, 0], [.2, .1])
 
 
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_staged_budget_reuses_prior_but_keeps_fresh_limits(device):
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('requires CUDA')
+    policy = PackedVerification(8)
+    policy.estimator = AcceptanceEstimator(7, device)
+    policy.step = 2
+    prior = torch.tensor([.9, .2, .7], device=device)[:, None].repeat(1, 7)
+    caps = torch.full((3,), 7, device=device)
+    extra = SimpleNamespace(draft_features=torch.zeros_like(prior),
+                            draft_confidence=DraftConfidence.publish(prior, caps + 1, 1))
+    plan = PackedBatch(policy, SimpleNamespace(is_dummy=False, is_chunk=False), extra, 0, 0, None,
+                       available=caps, layout=VerificationLayout.build(caps, 8, 24))
+    remaining = torch.tensor([3, 0, 23], device=device)
+    stop = SimpleNamespace(num_appendable_ids=remaining)
+    plan.stage_budget(stop)
+    updated = SimpleNamespace(draft_features=torch.ones_like(prior), num_rejected_tokens=caps - 2)
+    output = SimpleNamespace(stopped=remaining == 0, stop_pos=torch.tensor([-1, 1, -1], device=device))
+    plan.complete(updated, output, stop)
+    confidence = updated.draft_confidence
+    assert confidence.host is plan.staged_budget[0]
+    stale, available = confidence.budget_inputs(3)
+    np.testing.assert_equal(stale, prior.cpu().numpy())
+    np.testing.assert_equal(available, [2, 0, 7])
+    # An intervening prefill makes the new prediction eligible without
+    # overwriting the staged snapshot retained by the original batch.
+    selected = confidence.select(torch.tensor([2, 0], device=device), [2, 0])
+    fresh, available = selected.budget_inputs(4)
+    np.testing.assert_equal(fresh, policy.estimator.predict(updated.draft_features)[[2, 0]].cpu().numpy())
+    np.testing.assert_equal(available, [7, 2])
+    np.testing.assert_equal(confidence.budget_inputs(3)[0], prior.cpu().numpy())
+
+
 @pytest.mark.parametrize('lengths', [[7, 5, 3], [0, 0, 0], [7, 7, 7], [0, 7, 3], [0]])
 def test_token_axis_and_state_banks(lengths):
     n = len(lengths)
@@ -166,7 +228,8 @@ def test_token_axis_and_state_banks(lengths):
 def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
     policy = PackedVerification(8)
     if not eager:
-        policy.graphs = [1, 2, 4, 8, 16, 32]
+        policy.batches = [1, 2, 4]
+        policy.graphs = capture_sizes(policy.batches, 8)
     inputs = make_dummy_inputs(3, 8, True)
     inputs.is_dummy = False
     extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.tensor([[.9]*7, [.8]*7, [.5]*7])))
@@ -179,8 +242,8 @@ def test_dp4_tp2_ep8_one_gather_refills_only_full_graphs(mixed, eager):
                            global_is_decoding=not mixed, num_tokens=torch.tensor([16]*6 + [21]*2))
     packed = plan.resolve(inputs, meta, votes)
     refill = not mixed and not eager
-    assert packed.input_ids.numel() == (16 if refill else 7)
-    assert meta.num_tokens.tolist() == ([16]*4+[1, 1, 8, 8] if refill else
+    assert packed.input_ids.numel() == (12 if refill else 7)
+    assert meta.num_tokens.tolist() == ([12]*4+[1, 1, 8, 8] if refill else
                                         [11, 11, 7, 7, 1, 1] + [21 if mixed else 2]*2)
     assert meta.draft_num_tokens.tolist()[:4] == [16, 16, 24, 24]
     assert plan.layout.verified.sum() == plan.budget
@@ -196,3 +259,127 @@ def test_recovery_uses_target_bonus_at_admission_boundary():
     assert output.tolist() == [[1, 2, 9, -1], [5, -1, -1, -1], [4, -1, -1, -1]]
     assert rejected.tolist() == [1, 3, 3]
     assert last.tolist() == [9, 5, 4]
+
+
+@pytest.mark.parametrize('batch,limit,native', [(4, 14, True), (4, 13, False), (3, 14, False)])
+def test_full_block_requires_global_admission_and_same_capacity(batch, limit, native):
+    # The last two replicas are idle. A shorter live prefix or a cheaper
+    # packed graph must keep every rank on the variable-length path.
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    counts = torch.tensor([batch, batch, 2, 2, 1, 1, 1, 1])
+    idle = torch.arange(8) >= 4
+    votes = torch.tensor([[0, 7*batch, 7*batch], [0, 0, 0], [2, 8, limit], [2, 0, 0],
+                          [4, 0, 0], [4, 0, 0], [6, 0, 0], [6, 0, 0]])
+    for rank in (0, 2, 4, 6):
+        n = int(counts[rank])
+        meta = SimpleNamespace(global_is_decoding=True, is_decoding=torch.ones_like(idle), is_dummy=idle,
+                               batch_size=counts, num_tokens=counts*8)
+        inputs = make_dummy_inputs(n, 8, True)
+        inputs.is_dummy = bool(idle[rank])
+        caps = torch.full((n,), 7)
+        if rank == 2:
+            caps[-1] = limit - 7
+        extra = SimpleNamespace(draft_confidence=SimpleNamespace(current=torch.full((n, 7), .8)))
+        plan = PackedBatch(policy, inputs, extra, rank, rank, None, available=caps)
+        actual = plan.resolve(inputs, meta, votes)
+        assert plan.full_block is native and (actual is inputs) == native
+        assert actual.input_ids.numel() == meta.num_tokens[rank]
+        assert plan.budget == (0 if idle[rank] else int(caps.sum()))
+        restored = plan.restore(actual)
+        assert (extra.verification_layout is None) == native
+        assert restored.input_ids.shape == (1, n*8)
+
+
+@pytest.mark.parametrize('batch,native', [(1, True), (3, False), (4, True)])
+def test_local_full_block_preserves_feedback(batch, native):
+    policy = PackedVerification(8)
+    policy.batches = (1, 2, 4)
+    policy.graphs = capture_sizes(policy.batches, 8)
+    policy.estimator = AcceptanceEstimator(7, 'cpu')
+    inputs = make_dummy_inputs(batch, 8, True)
+    inputs.is_dummy = False
+    caps = torch.full((batch,), 7)
+    features = torch.zeros(batch, 7)
+    confidence = DraftConfidence.publish(policy.estimator.predict(features), caps + 1, 0)
+    extra = SimpleNamespace(draft_features=features, draft_confidence=confidence)
+    plan = PackedBatch(policy, inputs, extra, 0, 0, None, budget=7*batch, available=caps)
+    prepared = plan.pack(inputs, local=True)
+    assert plan.full_block is native
+    plan.restore(prepared)
+    output = SimpleNamespace(stopped=caps < 0, stop_pos=caps)
+    updated = SimpleNamespace(draft_features=features, num_rejected_tokens=caps - 2)
+    plan.complete(updated, output, SimpleNamespace(num_appendable_ids=caps))
+    assert output.verified_lengths.tolist() == [7]*batch
+    assert policy.estimator.stats[-1].tolist() == [batch]*3 + [0]*4
+
+
+@pytest.mark.parametrize('batch,budget', [(1, 0), (1, 5), (3, 0), (3, 21)])
+def test_tp_static_layout_reuses_indices_only(batch, budget, monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Unambiguous admission should not broadcast device lengths.')
+    monkeypatch.setattr(torch.distributed, 'broadcast', unexpected)
+    policy = PackedVerification(8)
+    inputs = make_dummy_inputs(batch, 8, True)
+    inputs.is_dummy = False
+    inputs.input_ids = torch.arange(batch * 8)[None]
+    inputs.target_position_ids = inputs.input_ids + 42
+    assert policy.static_layout(torch.ones(2, dtype=torch.long), 5) is None
+    layouts = []
+    for rank in (0, 1):
+        plan = PackedBatch(policy, inputs, None, rank, 0, object(), budget)
+        packed = plan.pack(inputs)
+        layouts.append(plan.layout)
+        assert plan.layout.verified.tolist() == [budget // batch] * batch
+        expected = inputs.input_ids.view(batch, 8)[:, :1 + budget // batch].reshape(1, -1)
+        assert torch.equal(packed.input_ids, expected)
+        assert torch.equal(packed.target_position_ids, expected + 42)
+        if budget == batch * 7 or batch == 1:
+            assert packed.input_ids.data_ptr() == inputs.input_ids.data_ptr()
+        inputs.input_ids = inputs.input_ids + 100
+        inputs.target_position_ids = inputs.input_ids + 42
+    assert layouts[0] is layouts[1]
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
+    # Intercept the device ABI to compare every verified logit and RNG
+    # position even when the CUDA rejection kernel isn't available.
+    verified = torch.tensor([0, 2, 1, 3])
+    layout = VerificationLayout.build(verified, 4, 10)
+    logits = torch.randn(10, 13, generator=torch.Generator().manual_seed(32))
+    drafts = torch.arange(12).view(4, 3)
+    policy = SamplingInputs(batch_size=4, max_top_k=0, has_greedy=mixed,
+                            top_k=torch.tensor([1, 4, 0, 1]) if mixed else None,
+                            top_p=torch.tensor([1., .5, 1., 1.]) if mixed else None,
+                            random_seeds=torch.tensor([7, 5, 3, 9]), random_offsets=torch.arange(4) * 19)
+    observed = {}
+
+    def sample(processor, values):
+        config = processor.sampling_inputs
+        observed['bonus'] = (values, config.random_seeds, config.random_offsets)
+        return values.argmax(-1)
+
+    def verify(values, ids, bonus, **kwargs):
+        assert values.is_contiguous()
+        observed['draft'] = values
+        observed['seed'] = kwargs['random_seeds']
+        observed['offset'] = kwargs['random_offsets']
+        return torch.cat((ids, bonus[:, None]), 1), torch.zeros_like(bonus), bonus
+
+    monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
+    sampler = RejectionSampler.__new__(RejectionSampler)
+    torch.nn.Module.__init__(sampler)
+    sampler._impl = SimpleNamespace(forward=verify)
+    expected = sampler(logits[layout.restore], drafts, _expand_sampling_inputs(policy, 4), layout=layout)
+    dense = observed.copy()
+    actual = sampler.forward_packed(logits, drafts, _expand_sampling_inputs(policy, 4, layout), layout=layout,
+                                    request_inputs=policy)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(observed['bonus'], dense['bonus'])
+    assert torch.equal(observed['bonus'][2], policy.random_offsets + verified)
+    assert torch.equal(observed['offset'], policy.random_offsets)
+    assert torch.equal(observed['seed'], policy.random_seeds)
+    for i, v in enumerate(verified):
+        assert torch.equal(observed['draft'][i, :v], dense['draft'][i, :v])

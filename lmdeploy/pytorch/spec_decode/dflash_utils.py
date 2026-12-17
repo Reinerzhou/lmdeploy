@@ -256,6 +256,18 @@ def supports_distributed_dflash2_auto_k(dist_config: DistConfig) -> bool:
     return (dist_config.dp, dist_config.ep, dist_config.attn_tp) == (4, 8, 2)
 
 
+def validate_packed_dflash2_target(model_config, specdecode_config):
+    """Reject unsupported targets before packed-AV graph warmup."""
+    if (specdecode_config is None or specdecode_config.method != 'dflash'
+            or not getattr(specdecode_config, 'enable_adaptive_verification', False)
+            or getattr(specdecode_config, 'auto_k', False)):
+        return
+    if not (is_glm5_dflash2_pair(model_config, specdecode_config.model_config)
+            and model_config.is_gated_delta and model_config.state_cache_is_indexed):
+        raise ValueError('DFlash standalone adaptive verification requires an indexed GLM-5.3-Flash '
+                         'target with a DFlash2 draft.')
+
+
 def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_config: Any) -> None:
     """Keep the first distributed DFlash2 contract local to attention TP.
 

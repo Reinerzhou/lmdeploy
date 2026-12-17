@@ -337,9 +337,10 @@ class SpeculativeDecodingStats:
             self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'])
 
     def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        """Update with per draft stats."""
+        """Count each decode step, including steps that only emit the
+        anchor."""
+        self.num_drafts += 1
         if num_draft_tokens > 0:
-            self.num_drafts += 1
             self.num_draft_tokens += num_draft_tokens
             self.num_accepted_tokens += num_accepted_tokens
             self.num_draft_tokens_per_pos[:num_draft_tokens] += 1

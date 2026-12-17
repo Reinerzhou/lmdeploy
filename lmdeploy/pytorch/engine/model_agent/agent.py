@@ -704,7 +704,8 @@ class BaseModelAgent:
                 self.adaptive.costs = ForwardCosts(use_graphs=graphs)
             if packed is not None:
                 packed.warmup_target(self, capture_batch_sizes)
-                capture_batch_sizes = []
+                # Also capture the regular full-block graph. AV can use it
+                # when every live replica admits every draft at the same cost.
             for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
@@ -1043,7 +1044,7 @@ class BaseModelAgent:
         if global_is_decoding:
             padding_batch_size = (max(all_batch_sizes) if verification is not None else
                                   self.spec_agent.get_padding_batch_size(max(all_num_tokens)))
-            if isinstance(verification, PackedBatch):
+            if isinstance(verification, PackedBatch) and not verification.full_block:
                 padding_batch_size = max(all_num_tokens)
             meta = self.patched_model.get_meta()
             meta.padding_batch_size = padding_batch_size
@@ -1134,7 +1135,8 @@ class BaseModelAgent:
                                             return_ce_loss: bool = False,
                                             seq_length: torch.Tensor = None,
                                             all_routed_experts: Any = None,
-                                            extra_inputs: ExtraInputs = None):
+                                            extra_inputs: ExtraInputs = None,
+                                            verification: PackedBatch | None = None):
         """Step postprocess with output."""
         rank = self.rank
         logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
@@ -1151,6 +1153,14 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
+        # DFlash2 rejection already finalized the output tokens and length.
+        # Stage the next budget before enqueueing the independent draft work.
+        stop = None
+        if verification is not None and inputs.is_decoding and not inputs.is_dummy:
+            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
+                                          extra_inputs=extra_inputs)
+            verification.stage_budget(stop[2])
+
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1166,12 +1176,10 @@ class BaseModelAgent:
             logits = None
 
         # stopping criteria
-        stopped, stop_pos, stopping_criteria = stopping_criteria.step(
-            next_token_ids,
-            sampling_inputs.stop_words,
-            inputs=inputs,
-            extra_inputs=extra_inputs,
-        )
+        if stop is None:
+            stop = stopping_criteria.step(next_token_ids, sampling_inputs.stop_words, inputs=inputs,
+                                          extra_inputs=extra_inputs)
+        stopped, stop_pos, stopping_criteria = stop
 
         # send output
         logger.debug(f'<ForwardTask> rank[{rank}]: Output')
@@ -1270,7 +1278,7 @@ class BaseModelAgent:
 
     async def _generation_outputs(self, inputs, output, extra_inputs, sampling_inputs, stopping_criteria,
                                   need_broadcast_next, return_logits=False, return_ce_loss=False,
-                                  all_routed_experts=None):
+                                  all_routed_experts=None, verification=None):
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
         # Packed DFlash2 consumes all logits through slice_extra_inputs. Its
@@ -1304,6 +1312,7 @@ class BaseModelAgent:
                     seq_length=seq_length,
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
+                    verification=verification,
                 ))
         else:
             batched_output = None
@@ -1637,7 +1646,7 @@ class BaseModelAgent:
             (inputs, extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output,
              model_metas) = await self._generation_outputs(inputs, output, extra_inputs, sampling_inputs,
                                                            stopping_criteria, need_broadcast_next, return_logits,
-                                                           return_ce_loss, all_routed_experts)
+                                                           return_ce_loss, all_routed_experts, verification=plan)
         else:
             (extra_inputs, stopping_criteria, extra_outputs, next_token_ids, batched_output,
              model_metas) = await self._verify_groups(groups, inputs, extra_inputs, sampling_inputs, stopping_criteria,

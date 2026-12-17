@@ -7,8 +7,10 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
+from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.spec_decode.packed_verification import PackedState, VerificationLayout, allocate_prefixes
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
+from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA replay requires a GPU')
 
@@ -119,3 +121,26 @@ def test_cuda_packed_greedy_sampler():
     probs = torch.tensor([[1.]*7, [1.]*5 + [.1]*2, [1.]*3 + [.01]*4], device='cuda')
     caps = torch.full((3,), 7, device='cuda', dtype=torch.long)
     assert allocate_prefixes(probs, caps, 15).tolist() == [7, 5, 3]
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@torch.inference_mode()
+def test_cuda_packed_random_sampler_matches_dense(mixed):
+    torch.manual_seed(482)
+    lengths = torch.arange(8, device='cuda')
+    layout = VerificationLayout.build(lengths, 8, 36)
+    sampler = RejectionSampler('cuda')
+    top_k = torch.where(lengths % 2 == 0, 1, 0) if mixed else None
+    request = SamplingInputs(batch_size=8, max_top_k=0, has_greedy=mixed, top_k=top_k,
+                             random_seeds=lengths + 71, random_offsets=lengths * 19)
+    dense = _expand_sampling_inputs(request, 8)
+    packed = _expand_sampling_inputs(request, 8, layout)
+    for iteration in range(8):
+        drafts = torch.randint(128, (8, 7), device='cuda')
+        q = torch.nn.functional.one_hot(drafts, 128).float()
+        logits = torch.randn(8, 8, 128, device='cuda')
+        logits[:, :iteration] = q[:, :iteration].log()
+        real = logits.flatten(0, 1).index_select(0, layout.flat_indices)
+        expected = sampler(real[layout.restore], drafts, dense, q, layout)
+        actual = sampler.forward_packed(real, drafts, packed, q, layout=layout, request_inputs=request)
+        torch.testing.assert_close(actual, expected)

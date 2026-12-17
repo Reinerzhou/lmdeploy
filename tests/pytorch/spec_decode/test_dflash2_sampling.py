@@ -3,6 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -234,3 +235,96 @@ def test_selector_single_candidate(sampler_backend, monkeypatch, seeded):
     torch.testing.assert_close(candidates.squeeze(-1), path, rtol=0, atol=0)
     torch.testing.assert_close(q, torch.ones_like(q), rtol=0, atol=0)
     assert not calls, 'Single-candidate selection must not call multinomial sampling.'
+
+
+@torch.inference_mode()
+def test_sampled_batch_reuses_contiguous_probability_workspace(sampler_backend):
+    from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
+
+    device, sampler = sampler_backend
+    batch, max_k, vocab = 3, 7, 67
+    rows = torch.arange(batch, device=device)
+    draft = (rows[:, None] + torch.arange(max_k, device=device)) % vocab
+    candidates = torch.stack((draft, (draft + 1) % vocab), dim=-1)
+    probs = torch.full(candidates.shape, .5, dtype=torch.float32, device=device)
+    proposal = CandidateProposal(candidates, probs, draft, rows, rows, torch.ones_like(rows, dtype=torch.bool))
+    workspace = torch.empty(batch, max_k, vocab, device=device)
+    logits = torch.arange(batch * (max_k + 1) * vocab, device=device, dtype=torch.float32)
+    logits = (logits % 17).view(batch, max_k + 1, vocab)
+    policy = SamplingInputs(batch_size=batch, max_top_k=40, top_k=torch.full_like(rows, 40),
+                            top_p=torch.full((batch, ), .95, device=device),
+                            random_seeds=torch.full_like(rows, 42), random_offsets=rows)
+    for k in (7, 3, 7):
+        compact = proposal.prefix(k)
+        actual = compact.dense(vocab, workspace)
+        expected = compact.dense(vocab)
+        assert actual.is_contiguous() and actual.data_ptr() == workspace.data_ptr()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        inputs = _expand_sampling_inputs(policy, k + 1)
+        torch.manual_seed(42)
+        got_values = sampler(logits[:, :k + 1], draft[:, :k], inputs, actual)
+        torch.manual_seed(42)
+        want_values = sampler(logits[:, :k + 1], draft[:, :k], inputs, expected)
+        for got, want in zip(got_values, want_values):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_sampled_av_window_does_not_condition_on_its_first_draft():
+    from lmdeploy.pytorch.spec_decode.adaptive_verification import AdaptiveVerification, DistributedVerification
+    from lmdeploy.pytorch.spec_decode.proposers.dflash import admission_features
+
+    policy = AdaptiveVerification(7)
+    costs = np.repeat(np.array([1., 1.5, 1.75, 2.3, 2.8, 3.3, 3.8, 4.3])[:, None], 2, axis=1)
+    policy.costs.target = {(1, width): cost for width, cost in enumerate(costs[:, 1], 1)}
+    policy.costs.context = {(1, width): .1 for width in range(1, 9)}
+    features = torch.zeros(2, 7)
+    features[0, 1] = 10.
+
+    def select(paths):
+        return [int(policy.select(policy.probabilities(path[None].numpy()), np.array([7]), costs)[0])
+                for path in paths]
+
+    def marginal(verified):
+        # The first draw is A or B with equal probability. If it is checked,
+        # p=q and it is kept. Otherwise, sample a fresh uniform anchor token.
+        return .5 * (1. if verified[0] else .5) + .5 * (0. if verified[1] else .5)
+
+    before = select(features)
+    assert before == [2, 0] and marginal(before) == .75
+    after = select(admission_features(features))
+    assert after[0] == after[1] and marginal(after) == .5
+    torch.testing.assert_close(admission_features(features, torch.tensor([True, False])), features)
+
+    def vote(path):
+        inputs = SimpleNamespace(seq_length=torch.tensor([8]), is_decoding=True, is_dummy=False)
+        extra = SimpleNamespace(output_draft_token_ids=torch.zeros(1, 7, dtype=torch.long),
+                                draft_features=path[None], mixed_draft_lengths=False)
+        return DistributedVerification.prepare(inputs, extra, 7, policy, SimpleNamespace(method='dflash')).expected
+
+    assert vote(features[0]) != vote(features[1])
+    safe = admission_features(features)
+    assert vote(safe[0]) == vote(safe[1])
+
+
+@torch.inference_mode()
+def test_selector_rng_ranges_do_not_overlap_after_shortening(monkeypatch):
+    from lmdeploy.pytorch.nn import multinomial_sampling as sampling_module
+
+    config = SimpleNamespace(hidden_size=8, vocab_size=11, selector_rng_stride=7,
+                             dflash_config={'selector_rank': 3, 'selector_top_k': 2})
+    selector = CandidateSelector(config, dtype=torch.float32, device='cpu')
+    for param in selector.parameters():
+        param.zero_()
+    calls = []
+
+    def sample(probs, seeds, offsets, indices):
+        calls.extend(zip(seeds.tolist(), offsets.tolist()))
+        return indices[:, 0]
+
+    monkeypatch.setattr(sampling_module, 'multinomial_sampling', sample)
+    for offset, width in [(4, 7), (5, 3), (9, 3)]:
+        selector.select(torch.zeros(1, width, 8), torch.zeros(1, width, 11), torch.tensor([0]),
+                        torch.tensor([1.]), torch.tensor([False]), torch.tensor([42]), torch.tensor([offset]))
+    counters = [counter for _, counter in calls]
+    assert counters == [*range(28, 35), *range(35, 38), *range(63, 66)]
+    assert len(set(calls)) == len(calls)

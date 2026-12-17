@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from dataclasses import replace
+
 import torch
 from torch import LongTensor, Tensor, nn
 from torch.profiler import record_function
@@ -97,6 +99,43 @@ class RejectionSampler(nn.Module):
         if layout is None:
             return result
         return self._truncate(result, layout.verified, bonus_token_ids)
+
+    @record_function('rejection_sample_packed')
+    def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs):
+        """Process only live logits until the rejection backend needs a dense
+        buffer."""
+        batch, num_drafts = draft_ids.shape
+        assert request_inputs.batch_size == batch and layout.restore.shape == (batch, num_drafts + 1)
+        assert logits.ndim == 2 and logits.size(0) == layout.rows.numel() == sampling_inputs.batch_size
+        if draft_probs is not None:
+            assert draft_probs.shape == (batch, num_drafts, logits.size(-1))
+
+        # The final real query supplies the independent bonus at offset V.
+        offsets = request_inputs.random_offsets
+        bonus_inputs = replace(request_inputs, random_offsets=offsets + layout.verified)
+        bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
+        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
+        filtered = FusedLogitsProcessor(sampling_inputs).filter_logits(logits)
+
+        is_greedy = None
+        if request_inputs.has_greedy:
+            assert request_inputs.top_k is not None
+            is_greedy = request_inputs.top_k == 1
+            # Keep argmax tie-breaking for greedy rows in a mixed batch.
+            filtered = logits.where(sampling_inputs.top_k[:, None] == 1, filtered)
+
+        indices = layout.restore[:, :-1].flatten()
+        draft_logits = filtered.index_select(0, indices).view(batch, num_drafts, -1)
+        result = self._impl.forward(
+            draft_logits,
+            draft_ids,
+            bonus,
+            is_greedy=is_greedy,
+            random_seeds=request_inputs.random_seeds,
+            random_offsets=offsets,
+            draft_probs=draft_probs,
+        )
+        return self._truncate(result, layout.verified, bonus)
 
     @staticmethod
     def _truncate(result, verified, bonus):

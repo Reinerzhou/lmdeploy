@@ -635,7 +635,8 @@ def test_short_adaptive_profile_keeps_learning_across_prefills(monkeypatch, batc
     agent._async_model_forward = AsyncMock(return_value={})
     agent._verification_lengths = Mock(return_value=(np.full(batch, verified), None))
 
-    async def generate(inputs, output, extra, *args):
+    async def generate(inputs, output, extra, *args, verification=None):
+        assert verification is None
         assert inputs.max_q_seqlen == verified + 1 and extra.draft_length == k
         tokens = torch.ones(batch, verified + 1, dtype=torch.long)
         return inputs, extra, None, None, tokens[:, 0], BatchedOutputs(tokens, None), None

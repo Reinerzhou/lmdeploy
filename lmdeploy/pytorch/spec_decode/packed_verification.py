@@ -26,6 +26,19 @@ def padded_tokens(sizes, tokens):
     raise ValueError(f'No packed target graph for {tokens} queries.')
 
 
+def packed_graph_shape(batches, batch, tokens, width):
+    """Return the shared request and token capacities of one packed replay.
+
+    Recurrent banks scale with requests, not attention queries. Keep at most one graph per mean query length for each
+    existing request bucket.
+    """
+    capacity = padded_tokens(batches, batch)
+    if not batch <= tokens <= batch * width:
+        raise ValueError(f'Invalid packed shape for {batch} requests and {tokens} queries.')
+    physical = (tokens + capacity - 1) // capacity * capacity
+    return capacity, physical
+
+
 class AcceptanceEstimator:
     """Online, position-dependent logistic fit on the proposal owner's
     device."""
@@ -83,32 +96,39 @@ class AcceptanceEstimator:
 class DraftConfidence:
     """Carry exact predictions with q across reorders and prefill merges.
 
-    CPU rows hold the most recent prediction, available drafts and generation step. A fresh request has a prior of one.
-    A gap (e.g. an intervening prefill) makes even the newest prediction eligible for the host budget.
+    CPU rows carry the previous prediction, available drafts and generation step. A fresh request has a prior of one. A
+    gap (e.g. an intervening prefill) makes even the newest prediction eligible for the host budget.
     """
 
     current: torch.Tensor
-    previous: np.ndarray
     host: torch.Tensor
     ready: object = None
 
-    @classmethod
-    def publish(cls, predicted, remaining, step, last=None):
-        batch, width = predicted.shape
-        prior = np.ones((batch, width), dtype=np.float32) if last is None else last.read()[:, :width]
+    @staticmethod
+    def stage(prior, remaining, step):
+        """Queue the next host budget as soon as rejection determines the
+        remaining lengths."""
+        batch, width = prior.shape
         # Reserve a target/bonus token. The stopping criteria also set
         # remaining <= 0 on an earlier EOS, including in prefetched rows.
-        row = predicted.new_empty((batch, width + 2))
-        row[:, :width] = predicted
+        row = prior.new_empty((batch, width + 2))
+        row[:, :width] = prior
         row[:, width] = (remaining - 1).clamp(0, width)
         row[:, width + 1] = step
-        if not predicted.is_cuda:
-            return cls(predicted, prior, row)
+        if not prior.is_cuda:
+            return row, None
         host = torch.empty_like(row, device='cpu', pin_memory=True)
         host.copy_(row, non_blocking=True)
         event = torch.cuda.Event()
         event.record()
-        return cls(predicted, prior, host, event)
+        return host, event
+
+    @classmethod
+    def publish(cls, predicted, remaining, step, last=None, staged=None):
+        if staged is None:
+            prior = torch.ones_like(predicted) if last is None else last.current
+            staged = cls.stage(prior, remaining, step)
+        return cls(predicted, *staged)
 
     def read(self):
         if self.ready is not None:
@@ -118,7 +138,13 @@ class DraftConfidence:
 
     def budget_inputs(self, step):
         row = self.read()
-        stale = np.where(row[:, -1:] < step - 1, row[:, :-2], self.previous)
+        stale = row[:, :-2]
+        # Only an intervening prefill (or other gap) makes newer predictions
+        # eligible. Ordinary consecutive steps never wait for the draft.
+        gap = row[:, -1] < step - 1
+        if gap.any():
+            stale = stale.copy()
+            stale[gap] = self.current.detach().cpu().numpy()[gap]
         return stale, row[:, -2].astype(np.int64)
 
     def select(self, indices, cpu_indices=None):
@@ -127,12 +153,11 @@ class DraftConfidence:
         if cpu_indices is None:
             cpu_indices = indices.cpu().numpy() if isinstance(indices, torch.Tensor) else indices
         host = self.read()[cpu_indices]
-        return DraftConfidence(self.current[indices], self.previous[cpu_indices], torch.from_numpy(host))
+        return DraftConfidence(self.current[indices], torch.from_numpy(host))
 
     def merge(self, other):
         host = np.concatenate((self.read(), other.read()))
-        return DraftConfidence(torch.cat((self.current, other.current)),
-                               np.concatenate((self.previous, other.previous)), torch.from_numpy(host))
+        return DraftConfidence(torch.cat((self.current, other.current)), torch.from_numpy(host))
 
 
 def cost_table(samples, limit, graph_limit, minimum=1e-6):
@@ -211,22 +236,39 @@ class VerificationLayout:
         restore = offsets[:-1, None] + torch.minimum(cols, verified[:, None])
         return cls(verified, offsets, rows, columns, rows * width + columns, restore)
 
+    @property
+    def full(self):
+        """All requests verify the whole block.
+
+        This is known from host shapes.
+        """
+        return self.flat_indices.numel() == self.restore.numel()
+
+    def pack_tokens(self, tensor):
+        """An uncut batch or a single admitted prefix is already in order."""
+        if self.full:
+            return tensor
+        if self.verified.numel() == 1:
+            return tensor[:, :self.flat_indices.numel()]
+        return tensor.index_select(1, self.flat_indices)
+
     def pack(self, inputs):
         """Keep per-request state identities.
 
         Pack only the query-token axis.
         """
-        ids = inputs.input_ids.index_select(1, self.flat_indices)
+        ids = self.pack_tokens(inputs.input_ids)
+        history = inputs.history_lengths[self.rows] + self.columns
         if inputs.target_position_ids is not None:
-            positions = inputs.target_position_ids.index_select(1, self.flat_indices)
+            positions = self.pack_tokens(inputs.target_position_ids)
         else:
-            positions = (inputs.history_lengths[self.rows] + self.columns)[None]
+            positions = history[None]
         # Each attention row sees exactly its own causal end position. KV
         # writes to the shared pages address distinct token offsets.
         adapters = inputs.local_adapter_ids
         return inputs.clone(input_ids=ids,
                             seq_length=torch.ones_like(self.rows),
-                            history_lengths=inputs.history_lengths[self.rows] + self.columns,
+                            history_lengths=history,
                             block_offsets=inputs.block_offsets.index_select(0, self.rows),
                             num_ignored_history=inputs.num_ignored_history[self.rows],
                             local_adapter_ids=adapters[self.rows] if adapters is not None else None,
@@ -304,28 +346,46 @@ class PackedVerification:
         self.step = 0
         self.estimator = None
         self.graphs = ()
+        self.batches = ()
         self.target = {}
         self.draft = None
+        self._static_layouts = {}
+
+    def static_layout(self, seq_length, budget):
+        """Reuse immutable indices when all TP ranks can infer every length."""
+        batch = seq_length.numel()
+        if batch > 1 and budget not in (0, batch * (self.width - 1)):
+            return None
+        key = (seq_length.device, seq_length.dtype, batch, budget)
+        if key not in self._static_layouts:
+            verified = seq_length.new_full((batch,), budget // batch)
+            self._static_layouts[key] = VerificationLayout.build(verified, self.width, batch + budget)
+        return self._static_layouts[key]
 
     def warmup_target(self, agent, batches):
-        """Capture by physical token count, independent of the chosen
-        prefixes."""
+        """Measure token costs at the request capacity of each replay."""
         from functools import partial
 
-        sizes = capture_sizes(batches, self.width)
-        if not agent.patched_model.backend_config.eager_mode:
-            self.graphs = sizes
+        if agent.patched_model.backend_config.eager_mode:
+            shapes = [(t, (t + self.width - 1) // self.width) for t in capture_sizes(batches, self.width)]
+        else:
+            self.batches = tuple(sorted(batches))
+            self.graphs = capture_sizes(self.batches, self.width)
+            shapes = [(b * q, b) for b in self.batches for q in range(1, self.width + 1)]
         costs = {}
-        for tokens in reversed(sizes):
-            batch = (tokens + self.width - 1) // self.width
+        for tokens, batch in sorted(shapes, reverse=True):
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
                                                        meta=agent.make_dummy_meta)
             verified = inputs.seq_length.new_full((batch,), self.width - 1)
-            verified[-1] = (tokens - 1) % self.width
+            if self.graphs:
+                verified.fill_(tokens // batch - 1)
+            else:
+                verified[-1] = (tokens - 1) % self.width
             packed = VerificationLayout.build(verified, self.width, tokens).pack(inputs)
             if agent.dist_config.dp > 1:
                 packed.build_dp_meta([tokens] * agent.dist_config.world_size)
+                packed.dp_meta.dp_batches = [batch] * agent.dist_config.world_size
                 packed.dp_meta.dp_is_decoding = True
                 agent.patched_model.get_meta().padding_batch_size = tokens
             for overrides in agent._decode_warmup_variants():
@@ -337,13 +397,13 @@ class PackedVerification:
                     agent.get_logits(hidden)
 
                 run()
-                table = costs.setdefault(bool(overrides.get('kpool_all_fit')), {})
+                table = costs.setdefault((bool(overrides.get('kpool_all_fit')), batch if self.graphs else None), {})
                 table[tokens] = median_latency(run)
         if agent.dist_config.dp > 1:
             agent.patched_model.get_meta().padding_batch_size = None
-        limit = self.graphs[-1] if self.graphs else 0
-        self.target = {key: cost_table(curve, sizes[-1], limit) for key, curve in costs.items()}
-        if True in costs:
+        self.target = {key: cost_table(curve, max(curve), max(curve) if self.graphs else 0)
+                       for key, curve in costs.items()}
+        if any(all_fit for all_fit, _ in costs):
             from lmdeploy.pytorch.configurations.glm5_next import kpool_all_fit_limit
             self.all_fit_limit = kpool_all_fit_limit(agent.patched_model.get_model().config)
         else:
@@ -371,7 +431,8 @@ class PackedVerification:
             plan.available = (stopping.num_appendable_ids - 1).clamp(0, self.width - 1)
             plan.limit = int(available.sum())
             all_fit = 0 < inputs.max_kv_seqlen <= self.all_fit_limit
-            plan.budget = choose_budget(stale, available, self.draft, self.target[all_fit])
+            capacity = padded_tokens(self.batches, len(available)) if self.batches else None
+            plan.budget = choose_budget(stale, available, self.draft, self.target[all_fit, capacity])
         return plan
 
 
@@ -389,6 +450,8 @@ class PackedBatch:
     limit: int = 0
     available: torch.Tensor | None = None
     layout: VerificationLayout | None = None
+    full_block: bool = False
+    staged_budget: tuple | None = None
 
     def values(self):
         return [self.leader, self.budget, self.limit]
@@ -402,9 +465,19 @@ class PackedBatch:
         budgets = votes[:, 1]
         tokens = torch.where(decoding, meta.batch_size + budgets, meta.num_tokens)
         if meta.global_is_decoding and self.policy.graphs:
-            physical = padded_tokens(self.policy.graphs, int(tokens.max()))
+            capacity, physical = packed_graph_shape(self.policy.batches, int(meta.batch_size.max()), int(tokens.max()),
+                                                    self.policy.width)
             budgets = torch.minimum(votes[:, 2], physical - meta.batch_size)
             tokens = meta.batch_size + budgets
+            # The native graph avoids per-layer KDA gathers. Decide from
+            # shared CPU metadata so all EP ranks launch the same graph.
+            # Never round a partial prefix up to a full verification.
+            if physical == capacity * self.policy.width:
+                full = meta.batch_size * self.policy.width
+                live_full = (tokens == full) | meta.is_dummy.bool()
+                self.full_block = bool((live_full & (meta.num_tokens == full)).all())
+                if self.full_block:
+                    tokens = full
         meta.num_tokens = tokens
         meta.draft_num_tokens = torch.where(decoding, meta.batch_size * self.policy.width, tokens)
         self.budget = int(budgets[self.rank])
@@ -419,25 +492,44 @@ class PackedBatch:
             scalar = torch.tensor([self.budget], dtype=torch.long)
             dist.broadcast(scalar, src=self.leader, group=self.group.cpu_group)
             self.budget = int(scalar[0])
-        if inputs.is_dummy:
-            verified = inputs.seq_length.new_zeros(batch)
-        elif self.rank == self.leader:
+        if local and self.budget == batch * (self.policy.width - 1):
+            self.full_block = not self.policy.graphs
+            if self.policy.graphs:
+                capacity, physical = packed_graph_shape(self.policy.batches, batch, batch + self.budget,
+                                                        self.policy.width)
+                self.full_block = physical == capacity * self.policy.width
+        self.layout = self.policy.static_layout(inputs.seq_length, self.budget)
+        if self.full_block:
+            return inputs
+        if self.layout is not None:
+            return self.layout.pack(inputs)
+        if self.rank == self.leader:
             probs = self.extra.draft_confidence.current
             verified = allocate_prefixes(probs, self.available, self.budget)
         else:
             verified = inputs.seq_length.new_empty(batch)
-        if not inputs.is_dummy and self.group is not None:
+        if self.group is not None:
             dist.broadcast(verified, src=self.leader, group=self.group.gpu_group)
         self.layout = VerificationLayout.build(verified, self.policy.width, batch + self.budget)
         return self.layout.pack(inputs)
 
     def restore(self, packed):
+        if self.full_block:
+            # Keep the layout on the plan for feedback and estimator labels.
+            self.extra.verification_layout = None
+            return packed
         if self.layout is None:
             return packed
         # From this point the engine again owns a full proposal window.
         # The target's auxiliary output and logits remain physically packed.
         self.extra.verification_layout = self.layout
         return self.original.clone(dp_meta=packed.dp_meta)
+
+    def stage_budget(self, stopping):
+        """Overlap the one-step delayed D2H transfer with this round's
+        draft."""
+        self.staged_budget = DraftConfidence.stage(self.extra.draft_confidence.current, stopping.num_appendable_ids,
+                                                   self.policy.step)
 
     def complete(self, extra, output, stopping):
         if self.rank != self.leader or self.original.is_dummy:
@@ -458,5 +550,5 @@ class PackedBatch:
         if not (self.original.is_chunk and not self.original.is_last_chunk):
             predicted = estimator.predict(extra.draft_features)
             extra.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids,
-                                                            self.policy.step, previous)
+                                                            self.policy.step, previous, self.staged_budget)
         self.policy.step += 1

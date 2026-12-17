@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.config import DistConfig
-from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config
+from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config, validate_packed_dflash2_target
 
 
 def pair():
@@ -23,6 +23,21 @@ def test_flash_distributed_admission(dp, ep, tp):
     dist = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp)
     assert dist.world_size == ep == dp * dist.attn_tp
     validate_dflash2_dist_config(target, draft, dist)
+
+
+def test_packed_av_rejects_stateless_target_but_fixed_width_is_allowed():
+    target, draft = pair()
+    spec = SimpleNamespace(method='dflash', model_config=draft, enable_adaptive_verification=True, auto_k=False)
+    validate_packed_dflash2_target(target, spec)
+
+    target.hf_config.model_type = 'glm_moe_dsa'
+    target.is_gated_delta = target.state_cache_is_indexed = False
+    validate_dflash2_dist_config(target, draft, DistConfig(tp=4))
+    with pytest.raises(ValueError, match='standalone adaptive verification requires an indexed'):
+        validate_packed_dflash2_target(target, spec)
+
+    spec.enable_adaptive_verification = False
+    validate_packed_dflash2_target(target, spec)
 
 
 @pytest.mark.parametrize('object_name,field,value', [
