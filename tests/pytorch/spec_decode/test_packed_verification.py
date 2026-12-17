@@ -81,6 +81,17 @@ def test_observe_only_graded_positions():
     assert fit.slope.item() == .5 and fit.bias.isfinite().all()
 
 
+def test_eager_only_costs_interpolate_between_measurements():
+    costs = cost_table({128: 1., 160: 2.}, 164, graph_limit=0)
+    assert costs[129] == pytest.approx(1.03125)
+    np.testing.assert_allclose(costs[[0, 127, 128, 144, 160, 164]], [1., 1., 1., 1.5, 2., 2.125])
+    # The first extra token is profitable without graph padding.
+    available = np.zeros(128, dtype=np.int64)
+    available[0] = 1
+    assert choose_budget(np.ones((128, 1)), available, np.full(129, 4.), costs) == 1
+    assert cost_table({1: 0.}, 3, graph_limit=0, minimum=0.).tolist() == [0.] * 4
+
+
 def test_cost_table_graph_buckets_and_eager_tail():
     table = cost_table({2: 2., 4: 1., 8: 4., 12: 7., 16: 9.}, 18, 8)
     np.testing.assert_equal(table, [2]*5 + [4]*4 + [7]*4 + [7.5, 8., 8.5, 9., 9.5, 10.])

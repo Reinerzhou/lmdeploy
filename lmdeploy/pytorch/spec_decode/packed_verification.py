@@ -170,7 +170,8 @@ def cost_table(samples, limit, graph_limit, minimum=1e-6):
     lengths = np.arange(limit + 1)
     result = times[np.searchsorted(sizes, lengths).clip(max=len(points) - 1)]
     eager = sizes > graph_limit
-    if graph_limit and eager.any():
+    # A zero graph limit means every measured size runs eagerly.
+    if eager.any():
         above = lengths > graph_limit
         result[above] = np.interp(lengths[above], sizes[eager], times[eager])
     if len(points) > 1:
