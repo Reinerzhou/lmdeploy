@@ -1316,6 +1316,7 @@ class SpecDecodeConfig:
                                        cudagraph_capture_batch_sizes=target_cache_cfg.cudagraph_capture_batch_sizes,
                                        device_type=target_cache_cfg.device_type,
                                        quant_policy=target_cache_cfg.quant_policy,
+                                       role=target_cache_cfg.role,
                                        migration_backend=target_cache_cfg.migration_backend)
             if dspark_config is not None and dspark_config.bundled_draft and (
                     target_cache_cfg.enable_prefix_caching or target_cache_cfg.use_mooncake_store):
