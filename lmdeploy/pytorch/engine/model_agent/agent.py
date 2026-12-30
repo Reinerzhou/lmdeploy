@@ -840,17 +840,19 @@ class BaseModelAgent:
                            draft=draft,
                            capture_dp_plan=capture_dp_plan)
 
-    def _is_dflash2_ep8(self) -> bool:
-        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
+    def _requires_dflash2_rank_agreement(self) -> bool:
+        """Include ranks with PCG disabled so inconsistent options fail before
+        capture."""
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_pcg_topology
 
         return (getattr(self.spec_agent, 'method', None) == 'dflash'
-                and is_dflash2_ep8_topology(self.dist_config)
+                and is_dflash2_pcg_topology(self.dist_config)
                 and is_dflash2(self.spec_agent.model_config.hf_config))
 
     def _get_warmup_plan(self) -> _WarmupPlan | None:
         """Agree on all EP steps before any rank can skip or start warmup."""
         cfg = self.dist_config
-        if not self._is_dflash2_ep8():
+        if not self._requires_dflash2_rank_agreement():
             return None if _envs.skip_warmup else self._build_warmup_plan(include_draft=False)
 
         # Independent DP frontends can disagree. Even a skipped rank or a
@@ -2614,6 +2616,7 @@ class BaseModelAgent:
         cache = self.cache_config
         backend = self.backend_config.moe_backend
         local = dict(dp=self.dist_config.dp,
+                     role=cache.role,
                      moe_backend=backend,
                      max_batches=cache.max_batches,
                      num_spec_tokens=self.spec_agent.num_spec_tokens,
@@ -2627,7 +2630,7 @@ class BaseModelAgent:
     def build_model(self):
         """Build model api."""
         with self.all_context():
-            if self._is_dflash2_ep8():
+            if self._requires_dflash2_rank_agreement():
                 self._check_dflash2_build()
             self._build_model()
             if getattr(self, '_frozen_draft_offloaded', False):
