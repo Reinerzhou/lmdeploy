@@ -2087,14 +2087,26 @@ class BaseModelAgent:
             inputs, extra_inputs = av.pack_verify_inputs(
                 inputs, extra_inputs, dist_ctx=self.dist_ctx, slots_cpu=slots_cpu, guided_active=guided_active
             )
-        fwd_kwargs = {'cache_inputs': cache_inputs}
-        if return_ce_loss:
-            fwd_kwargs['return_ce_loss'] = True
-        output = await self._async_model_forward(
-            inputs,
-            return_logits=return_logits or return_ce_loss,
-            **fwd_kwargs,
-        )
+        # All DP participants must still enter the padded draft query if
+        # even one peer finishes a prompt. Only skip the unused token path
+        # when the existing collective plan rules out a query everywhere.
+        block_plan = getattr(inputs.dp_meta, 'block_plan', None)
+        context_only = (block_plan is not None and not block_plan.run_query
+                        and self.cache_config.role == EngineRole.Prefill
+                        and getattr(spec_agent, 'method', None) == 'dflash'
+                        and (inputs.is_dummy or (inputs.is_chunk and not inputs.is_last_chunk))
+                        and not (prefill_input_logprobs or return_ce_loss or return_routed_experts))
+        if context_only:
+            output = await self.async_forward(inputs, cache_inputs=cache_inputs)
+        else:
+            fwd_kwargs = {'cache_inputs': cache_inputs}
+            if return_ce_loss:
+                fwd_kwargs['return_ce_loss'] = True
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                **fwd_kwargs,
+            )
 
         plan_graph = getattr(self, '_dp_plan_graph', None)
         if plan_graph is not None:
@@ -2152,14 +2164,25 @@ class BaseModelAgent:
 
             return
 
-        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
-        seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = None if self.spec_agent.is_enabled() else self._slice_outs(logits, seq_length)
-        extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
-        publication_slots = getattr(self, '_av_decode_slots_cpu', None) if need_update_inputs else _av_prefill_slots_cpu
+        if not context_only:
+            logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
+            seq_length = output.get('seq_length', inputs.seq_length)
+            last_logits = None if self.spec_agent.is_enabled() else self._slice_outs(logits, seq_length)
+            extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
+            publication_slots = (getattr(self, '_av_decode_slots_cpu', None)
+                                 if need_update_inputs else _av_prefill_slots_cpu)
 
-        if self.need_output:
+        if context_only:
+            # Keep the normal cache-copy, cursor and all-rank completion path
+            # below. No sampled IDs or proposal need to cross the host boundary.
+            batched_output = None
+            if not inputs.is_dummy:
+                _, output = self.spec_agent.update_main_model_outputs(output, inputs)
+                extra_inputs.target_hidden_states = output['hidden_states']
+                with self.spec_agent.draft_context():
+                    self.spec_agent.proposer.materialize_context(inputs, extra_inputs, self.spec_agent.cache_engine)
+        elif self.need_output:
             logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
 
             (
