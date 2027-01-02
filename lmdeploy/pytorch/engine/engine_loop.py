@@ -472,7 +472,7 @@ class EngineLoop:
         accepted = None
         # A migrated first verification has explicit inputs instead of a decode delta.
         if (self.config.num_speculative_tokens is not None and self.config.enable_metrics
-                and (model_inputs is None or (self.config.dflash2_pd and model_inputs.is_decoding))):
+                and (model_inputs is None or (model_inputs.is_decoding and getattr(self.config, 'dflash2_pd', False)))):
             tokens = batched_outputs.next_token_ids.numpy().reshape(len(running), -1)
             accepted = np.count_nonzero(tokens >= 0, axis=1) - 1
 

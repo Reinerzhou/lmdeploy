@@ -1238,8 +1238,9 @@ class BaseModelAgent:
         has_drafts = ids.ndim == 2
         if has_drafts:
             drafts = getattr(extra, 'draft_token_ids', None)
+            # Empty PD fields are harmless. Populated proposals need the full output copy.
             if (drafts is None or drafts.shape != (batch, ids.size(1) - 1)
-                    or len(vars(extra)) != 1):
+                    or any(k != 'draft_token_ids' and v is not None for k, v in vars(extra).items())):
                 return ready
             sources += (drafts,)
             pool = self._d2h_spec_free_buffers
